@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+
+[package]
+name    = "osc-client"
+version = "0.1.0"
+edition = "2024"
+description = "Host-side client for the osc-native bus: transport-generic session over the adapter link pipe, typed command surface, MGMT choreographies."
+
+[features]
+default = ["nusb"]
+nusb = ["dep:nusb"]
+# In-process adapter over the DES sim: full-stack tests with no hardware.
+fake-adapter = ["dep:osc-integration"]
+
+[dependencies]
+futures-lite  = "2"
+futures-timer = "3"
+nusb          = { version = "0.1", optional = true }
+osc-host      = { git = "https://github.com/OpenServoCore/osc-host-ch32", branch = "main" }
+osc-protocol  = { git = "https://github.com/OpenServoCore/osc-protocol", branch = "main", features = ["software-crc"] }
+osc-integration = { git = "https://github.com/OpenServoCore/osc-integration", branch = "main", optional = true }
+
+[[example]]
+name = "fleet_smoke"
+required-features = ["nusb"]
