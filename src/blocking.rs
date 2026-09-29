@@ -6,11 +6,19 @@ use std::time::Duration;
 use futures_lite::future::block_on;
 use osc_protocol::wire::{BaudRate, Id, Inst};
 
-use crate::client::{Chain, Ping, Reply};
+use crate::client::{Chain, Ping, Reply, StreamReply};
+use crate::common::{self, Health, Identity};
+use crate::cyclic::Cycle;
+use crate::data_state::{self, DataState};
+use crate::descriptor::Descriptor;
 use crate::error::Error;
-use crate::mgmt::{self, Uid};
+use crate::mgmt::{self, CalTrace, Found, Uid};
 use crate::pipe::Pipe;
+use crate::pos_lut::{self, PosLut};
 use crate::session::LinkInfo;
+use crate::stamp::{self, Verdict};
+#[cfg(feature = "bench")]
+use crate::wire::EdgeDrain;
 
 pub struct Client<P: Pipe>(crate::Client<P>);
 
@@ -28,6 +36,10 @@ impl<P: Pipe> Client<P> {
         self.0.pipe_mut()
     }
 
+    pub fn into_pipe(self) -> P {
+        self.0.into_pipe()
+    }
+
     pub fn set_guard(&mut self, guard: Duration) {
         self.0.set_guard(guard);
     }
@@ -38,6 +50,22 @@ impl<P: Pipe> Client<P> {
 
     pub fn exchange(&mut self, id: Id, inst: Inst, payload: &[u8]) -> Result<Reply, Error> {
         block_on(self.0.exchange(id, inst, payload))
+    }
+
+    pub fn exchange_stream(
+        &mut self,
+        id: Id,
+        inst: Inst,
+        payload: &[u8],
+        window: Duration,
+    ) -> Result<StreamReply, Error> {
+        block_on(self.0.exchange_stream(id, inst, payload, window))
+    }
+
+    /// Quiet bus time (sec 8 pacing): wall time on hardware, sim time on
+    /// the fake adapter.
+    pub fn pause(&mut self, d: Duration) {
+        block_on(self.0.pause(d));
     }
 
     pub fn ping(&mut self, id: Id) -> Result<Ping, Error> {
@@ -93,16 +121,36 @@ impl<P: Pipe> Client<P> {
         block_on(self.0.set_response_deadline(us))
     }
 
-    pub fn set_rails(&mut self, v3v3: bool, v5: bool) -> Result<(), Error> {
+    pub fn set_rails(&mut self, v3v3: bool, v5: bool) -> Result<(bool, bool), Error> {
         block_on(self.0.set_rails(v3v3, v5))
+    }
+
+    pub fn set_rail_3v3(&mut self, on: bool) -> Result<(bool, bool), Error> {
+        block_on(self.0.set_rail_3v3(on))
+    }
+
+    pub fn set_rail_5v(&mut self, on: bool) -> Result<(bool, bool), Error> {
+        block_on(self.0.set_rail_5v(on))
+    }
+
+    pub fn rails(&mut self) -> Result<(bool, bool), Error> {
+        block_on(self.0.rails())
     }
 
     pub fn enter_bootloader(&mut self) -> Result<(), Error> {
         block_on(self.0.enter_bootloader())
     }
 
-    pub fn discover(&mut self) -> Result<Vec<Uid>, Error> {
+    pub fn discover(&mut self) -> Result<Vec<Found>, Error> {
         block_on(mgmt::discover(&mut self.0))
+    }
+
+    pub fn bus_present(&mut self) -> Result<bool, Error> {
+        block_on(mgmt::bus_present(&mut self.0))
+    }
+
+    pub fn find_bus_baud(&mut self) -> Result<Option<BaudRate>, Error> {
+        block_on(mgmt::find_bus_baud(&mut self.0))
     }
 
     pub fn assign(&mut self, uid: &Uid, new_id: Id) -> Result<(), Error> {
@@ -127,5 +175,130 @@ impl<P: Pipe> Client<P> {
 
     pub fn rescue_sweep(&mut self, ids: &[Id]) -> Result<Vec<(Id, bool)>, Error> {
         block_on(mgmt::rescue_sweep(&mut self.0, ids))
+    }
+
+    pub fn set_baud(&mut self, ids: &[Id], rate: BaudRate) -> Result<Vec<(Id, bool)>, Error> {
+        block_on(mgmt::set_baud(&mut self.0, ids, rate))
+    }
+
+    pub fn cal_verify(
+        &mut self,
+        ids: &[Id],
+        trains: u8,
+        gap_us: u16,
+        gaps: u8,
+    ) -> Result<Vec<CalTrace>, Error> {
+        block_on(mgmt::cal_verify(&mut self.0, ids, trains, gap_us, gaps))
+    }
+
+    pub fn identity(&mut self, id: Id) -> Result<Identity, Error> {
+        block_on(common::identity(&mut self.0, id))
+    }
+
+    pub fn health(&mut self, id: Id) -> Result<Health, Error> {
+        block_on(common::health(&mut self.0, id))
+    }
+
+    pub fn clear_counters(&mut self, id: Id) -> Result<(), Error> {
+        block_on(common::clear_counters(&mut self.0, id))
+    }
+
+    pub fn read_span(&mut self, id: Id, lo: u16, hi: u16) -> Result<Vec<u8>, Error> {
+        block_on(self.0.read_span(id, lo, hi))
+    }
+
+    pub fn data_state(&mut self, id: Id, d: &Descriptor) -> Result<DataState, Error> {
+        block_on(data_state::read(&mut self.0, id, d))
+    }
+
+    /// The stamp of the set the servo holds now.
+    pub fn plant_stamp(&mut self, id: Id, d: &Descriptor) -> Result<u16, Error> {
+        block_on(stamp::compute(&mut self.0, id, d))
+    }
+
+    pub fn stamp_verdict(&mut self, id: Id, d: &Descriptor) -> Result<Verdict, Error> {
+        block_on(stamp::verdict(&mut self.0, id, d))
+    }
+
+    /// Stamp the live set; the firmware verifies it only with torque off.
+    pub fn restamp(&mut self, id: Id, d: &Descriptor) -> Result<u16, Error> {
+        block_on(stamp::restamp(&mut self.0, id, d))
+    }
+
+    /// The position table as the servo holds it (every page FETCHed) and its
+    /// state.
+    pub fn pos_lut(&mut self, id: Id, d: &Descriptor) -> Result<PosLut, Error> {
+        block_on(pos_lut::read(&mut self.0, id, d))
+    }
+
+    pub fn pos_lut_state(&mut self, id: Id, d: &Descriptor) -> Result<u8, Error> {
+        block_on(pos_lut::state(&mut self.0, id, d))
+    }
+
+    /// STORE, COMMIT and verify a position table; torque must be off. Never
+    /// stamps.
+    pub fn write_pos_lut(
+        &mut self,
+        id: Id,
+        d: &Descriptor,
+        points: &[i16; pos_lut::INTERVALS],
+    ) -> Result<(), Error> {
+        block_on(pos_lut::write(&mut self.0, id, d, points))
+    }
+
+    /// The identity as a LIVE all-zero table.
+    pub fn clear_pos_lut(&mut self, id: Id, d: &Descriptor) -> Result<(), Error> {
+        block_on(pos_lut::clear(&mut self.0, id, d))
+    }
+
+    /// COMMIT the table the servo holds against the stops as they are now;
+    /// the `pos_lut_state` after. Torque must be off.
+    pub fn recommit_pos_lut(&mut self, id: Id, d: &Descriptor) -> Result<u8, Error> {
+        block_on(pos_lut::recommit(&mut self.0, id, d))
+    }
+
+    pub fn read_profile(&mut self, id: Id, slot: u8) -> Result<Vec<u8>, Error> {
+        block_on(self.0.read_profile(id, slot))
+    }
+
+    pub fn gread_profile(&mut self, ids: &[Id], slot: u8) -> Result<Chain, Error> {
+        block_on(self.0.gread_profile(ids, slot))
+    }
+
+    /// One [`Cycle`] exchange (see `cyclic`): held group writes, COMMIT,
+    /// telemetry chain.
+    pub fn step(&mut self, cycle: &Cycle, payloads: &[&[u8]]) -> Result<Chain, Error> {
+        block_on(cycle.step(&mut self.0, payloads))
+    }
+}
+
+#[cfg(feature = "bench")]
+impl<P: Pipe> Client<P> {
+    pub fn wire_send(&mut self, bytes: &[u8]) -> Result<u32, Error> {
+        block_on(self.0.wire_send(bytes))
+    }
+
+    pub fn wire_burst(&mut self, frames: &[&[u8]]) -> Result<u32, Error> {
+        block_on(self.0.wire_burst(frames))
+    }
+
+    pub fn wire_pulse_low(&mut self, us: u16) -> Result<u32, Error> {
+        block_on(self.0.wire_pulse_low(us))
+    }
+
+    pub fn wire_train(&mut self, announce: &[u8], gap_us: u16, breaks: u8) -> Result<u32, Error> {
+        block_on(self.0.wire_train(announce, gap_us, breaks))
+    }
+
+    pub fn wire_baud(&mut self, bps: u32) -> Result<u32, Error> {
+        block_on(self.0.wire_baud(bps))
+    }
+
+    pub fn drain_edges(&mut self) -> Result<EdgeDrain, Error> {
+        block_on(self.0.drain_edges())
+    }
+
+    pub fn reset_capture(&mut self) -> Result<(), Error> {
+        block_on(self.0.reset_capture())
     }
 }

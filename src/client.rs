@@ -42,10 +42,30 @@ pub struct Reply {
     pub trailing: bool,
 }
 
+/// One collected TEL burst. `frames` are the CRC-clean `Stream` statuses in
+/// arrival order (payload byte 0 is the stream_seq -- a corrupt frame is
+/// dropped by the adapter and shows up as `garble` plus a seq gap).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamReply {
+    /// The arm's own ack, when the instruction owed one (a broadcast or
+    /// NOREPLY arm owes none).
+    pub ack: Option<Status>,
+    pub frames: Vec<Status>,
+    /// `Complete` at the LAST-flagged frame; `Timeout` when the window
+    /// expired first.
+    pub outcome: Outcome,
+    pub tick: u32,
+    /// Engine-counted clean statuses (ack + frames) -- a cross-check
+    /// against record loss.
+    pub statuses: u16,
+    pub garble: u16,
+    pub trailing: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ping {
     pub model: u16,
-    pub fw: u8,
+    pub fw: u16,
     pub alert: bool,
 }
 
@@ -62,11 +82,13 @@ pub struct Chain {
 /// Client-side watchdog on pipe delivery: catches a dead adapter, carries
 /// no protocol meaning (the engine owns every protocol window), so it sits
 /// orders of magnitude above them.
-const DEFAULT_GUARD: Duration = Duration::from_secs(2);
+pub const DEFAULT_GUARD: Duration = Duration::from_secs(2);
 
 pub struct Client<P: Pipe> {
-    pipe: P,
-    session: Session,
+    pub(crate) pipe: P,
+    pub(crate) session: Session,
+    #[cfg(feature = "bench")]
+    pub(crate) anchor: crate::wire::EdgeAnchor,
     info: LinkInfo,
     guard: Duration,
 }
@@ -77,9 +99,12 @@ impl<P: Pipe> Client<P> {
         let mut c = Self {
             pipe,
             session: Session::new(),
+            #[cfg(feature = "bench")]
+            anchor: Default::default(),
             info: LinkInfo {
                 version: 0,
                 ticks_per_us: 1,
+                diag: None,
             },
             guard: DEFAULT_GUARD,
         };
@@ -108,6 +133,15 @@ impl<P: Pipe> Client<P> {
         self.guard = guard;
     }
 
+    pub fn guard(&self) -> Duration {
+        self.guard
+    }
+
+    /// Give the transport back (to close a pipe that closes by value).
+    pub fn into_pipe(self) -> P {
+        self.pipe
+    }
+
     /// Convert a terminal tick count (a span, not an instant) to wall time.
     pub fn ticks(&self, span: u32) -> Duration {
         Duration::from_nanos(span as u64 * 1_000 / self.info.ticks_per_us as u64)
@@ -125,7 +159,7 @@ impl<P: Pipe> Client<P> {
         }
     }
 
-    async fn next_record(&mut self) -> Result<Record, Error> {
+    pub(crate) async fn next_record(&mut self) -> Result<Record, Error> {
         loop {
             if let Some(record) = self.session.next_record()? {
                 return Ok(record);
@@ -135,11 +169,9 @@ impl<P: Pipe> Client<P> {
         }
     }
 
-    /// Submit one engine command and collect its full answer.
-    pub async fn submit(&mut self, cmd: Command<'_>) -> Result<Reply, Error> {
-        let mut out = Vec::new();
-        let seq = self.session.encode_submit(&mut out, &cmd);
-        self.pipe.send(&out).await?;
+    /// Send one encoded SUBMIT and gather its statuses up to the terminal.
+    async fn collect(&mut self, out: &[u8], seq: u16) -> Result<(Vec<Status>, Closed), Error> {
+        self.pipe.send(out).await?;
         let mut statuses = Vec::new();
         loop {
             match self.next_record().await? {
@@ -160,17 +192,20 @@ impl<P: Pipe> Client<P> {
                     seq: s,
                     outcome,
                     tick,
+                    statuses: counted,
                     garble,
                     trailing,
-                    ..
                 } if s == seq => {
-                    return Ok(Reply {
+                    return Ok((
                         statuses,
-                        outcome,
-                        tick,
-                        garble,
-                        trailing,
-                    });
+                        Closed {
+                            outcome,
+                            tick,
+                            statuses: counted,
+                            garble,
+                            trailing,
+                        },
+                    ));
                 }
                 Record::Rejected { seq: s, reason } if s == seq => {
                     return Err(Error::Link(LinkError::Rejected(RejectReason::from_byte(
@@ -182,8 +217,67 @@ impl<P: Pipe> Client<P> {
         }
     }
 
+    /// Submit one engine command and collect its full answer.
+    pub async fn submit(&mut self, cmd: Command<'_>) -> Result<Reply, Error> {
+        let mut out = Vec::new();
+        let seq = self.session.encode_submit(&mut out, &cmd);
+        let (statuses, t) = self.collect(&out, seq).await?;
+        Ok(Reply {
+            statuses,
+            outcome: t.outcome,
+            tick: t.tick,
+            garble: t.garble,
+            trailing: t.trailing,
+        })
+    }
+
     pub async fn exchange(&mut self, id: Id, inst: Inst, payload: &[u8]) -> Result<Reply, Error> {
         self.submit(Command::Exchange { id, inst, payload }).await
+    }
+
+    /// Stream-tagged exchange (TEL burst carrier): submit `inst`, then keep
+    /// collecting until the LAST-flagged frame or until `window` -- the
+    /// whole-burst allowance the adapter enforces -- expires (the reply then
+    /// carries `Outcome::Timeout`). The pipe guard must exceed `window` for
+    /// a burst that goes quiet mid-stream ([`Client::set_guard`]).
+    pub async fn exchange_stream(
+        &mut self,
+        id: Id,
+        inst: Inst,
+        payload: &[u8],
+        window: Duration,
+    ) -> Result<StreamReply, Error> {
+        let window_us = u32::try_from(window.as_micros()).unwrap_or(u32::MAX);
+        let mut out = Vec::new();
+        let seq = self.session.encode_submit(
+            &mut out,
+            &Command::ExchangeStream {
+                id,
+                inst,
+                payload,
+                window_us,
+            },
+        );
+        let (mut collected, t) = self.collect(&out, seq).await?;
+        let ack = match collected.first() {
+            Some(s) if s.result != Some(ResultCode::Stream) => Some(collected.remove(0)),
+            _ => None,
+        };
+        Ok(StreamReply {
+            ack,
+            frames: collected,
+            outcome: t.outcome,
+            tick: t.tick,
+            statuses: t.statuses,
+            garble: t.garble,
+            trailing: t.trailing,
+        })
+    }
+
+    /// Quiet bus time (the sec 8 pacing primitive): wall time on hardware,
+    /// sim time on the fake adapter.
+    pub async fn pause(&mut self, d: Duration) {
+        self.pipe.pause(d).await;
     }
 
     /// Digest a single-status reply: exactly one OK status or an error.
@@ -203,12 +297,12 @@ impl<P: Pipe> Client<P> {
     pub async fn ping(&mut self, id: Id) -> Result<Ping, Error> {
         let inst = Inst::instruction(Opcode::Ping, 0);
         let status = Self::sole_ok(self.exchange(id, inst, &[]).await?)?;
-        if status.payload.len() < 3 {
+        if status.payload.len() < 4 {
             return Err(desync_msg("short PING payload".into()));
         }
         Ok(Ping {
             model: u16::from_le_bytes([status.payload[0], status.payload[1]]),
-            fw: status.payload[2],
+            fw: u16::from_le_bytes([status.payload[2], status.payload[3]]),
             alert: status.alert,
         })
     }
@@ -217,6 +311,33 @@ impl<P: Pipe> Client<P> {
         let mut p = [0u8; 8];
         let n = build::read(&mut p, addr, count).ok_or(Error::Servo(ResultCode::Range))?;
         let inst = Inst::instruction(Opcode::Read, 0);
+        let status = Self::sole_ok(self.exchange(id, inst, &p[..n]).await?)?;
+        Ok(status.payload)
+    }
+
+    /// Read `[lo, hi)` in as many status-frame-sized READs as it takes.
+    pub async fn read_span(&mut self, id: Id, lo: u16, hi: u16) -> Result<Vec<u8>, Error> {
+        const CHUNK: u16 = 252;
+        let mut out = Vec::with_capacity(hi.saturating_sub(lo) as usize);
+        let mut addr = lo;
+        while addr < hi {
+            let len = CHUNK.min(hi - addr);
+            let b = self.read(id, addr, len).await?;
+            if b.len() < len as usize {
+                return Err(desync_msg(format!("short read at {addr:#06x}")));
+            }
+            out.extend_from_slice(&b[..len as usize]);
+            addr += len;
+        }
+        Ok(out)
+    }
+
+    /// Single-target PROFILE read (sec 5.2): the payload names a slot the
+    /// target pre-configured; the reply streams its gathered spans.
+    pub async fn read_profile(&mut self, id: Id, slot: u8) -> Result<Vec<u8>, Error> {
+        let mut p = [0u8; 1];
+        let n = build::read_profile(&mut p, slot).ok_or(Error::Servo(ResultCode::Range))?;
+        let inst = Inst::instruction(Opcode::Read, Inst::FLAG_PROFILE);
         let status = Self::sole_ok(self.exchange(id, inst, &p[..n]).await?)?;
         Ok(status.payload)
     }
@@ -259,13 +380,18 @@ impl<P: Pipe> Client<P> {
             .ok_or(Error::Servo(ResultCode::Limit))?;
         let inst = Inst::instruction(Opcode::Gread, 0);
         let reply = self.exchange(Id::BROADCAST, inst, &p[..n]).await?;
-        Ok(Chain {
-            statuses: reply.statuses,
-            timeout_slot: match reply.outcome {
-                Outcome::Timeout { slot } => Some(slot),
-                _ => None,
-            },
-        })
+        Ok(chain_digest(reply))
+    }
+
+    /// Uniform profile-slot GREAD (sec 5.2): each target streams the span
+    /// list it pre-configured for `slot`.
+    pub async fn gread_profile(&mut self, ids: &[Id], slot: u8) -> Result<Chain, Error> {
+        let mut p = vec![0u8; ids.len() + 4];
+        let n = build::gread_profile_uniform(&mut p, slot, ids)
+            .ok_or(Error::Servo(ResultCode::Limit))?;
+        let inst = Inst::instruction(Opcode::Gread, Inst::FLAG_PROFILE);
+        let reply = self.exchange(Id::BROADCAST, inst, &p[..n]).await?;
+        Ok(chain_digest(reply))
     }
 
     /// Uniform GWRITE (silent unless a slice is missing -- completes at TX
@@ -334,13 +460,33 @@ impl<P: Pipe> Client<P> {
         Ok(())
     }
 
-    /// Drive the adapter's DUT power rails (absolute state).
-    pub async fn set_rails(&mut self, v3v3: bool, v5: bool) -> Result<(), Error> {
+    /// Drive both DUT power rails (absolute state); returns the acked
+    /// `(3V3, 5V)` state.
+    pub async fn set_rails(&mut self, v3v3: bool, v5: bool) -> Result<(bool, bool), Error> {
+        self.rails_op(v3v3 as u8 | (v5 as u8) << 1, 0b11).await
+    }
+
+    /// Drive the 3V3 rail, 5V untouched.
+    pub async fn set_rail_3v3(&mut self, on: bool) -> Result<(bool, bool), Error> {
+        self.rails_op(on as u8, 0b01).await
+    }
+
+    /// Drive the 5V rail, 3V3 untouched.
+    pub async fn set_rail_5v(&mut self, on: bool) -> Result<(bool, bool), Error> {
+        self.rails_op((on as u8) << 1, 0b10).await
+    }
+
+    /// Read the rails without driving them.
+    pub async fn rails(&mut self) -> Result<(bool, bool), Error> {
+        self.rails_op(0, 0).await
+    }
+
+    async fn rails_op(&mut self, state: u8, mask: u8) -> Result<(bool, bool), Error> {
         let mut out = Vec::new();
-        Session::encode_set_rails(&mut out, v3v3, v5);
+        Session::encode_set_rails(&mut out, state, mask);
         self.pipe.send(&out).await?;
         match self.next_record().await? {
-            Record::RailsAck { .. } => Ok(()),
+            Record::RailsAck { state } => Ok((state & 1 != 0, state & 2 != 0)),
             other => Err(desync("RAILS ack", &other)),
         }
     }
@@ -358,10 +504,29 @@ impl<P: Pipe> Client<P> {
     }
 }
 
-fn desync(expected: &str, got: &Record) -> Error {
+/// A command's terminal, digested off the record.
+struct Closed {
+    outcome: Outcome,
+    tick: u32,
+    statuses: u16,
+    garble: u16,
+    trailing: bool,
+}
+
+fn chain_digest(reply: Reply) -> Chain {
+    Chain {
+        statuses: reply.statuses,
+        timeout_slot: match reply.outcome {
+            Outcome::Timeout { slot } => Some(slot),
+            _ => None,
+        },
+    }
+}
+
+pub(crate) fn desync(expected: &str, got: &Record) -> Error {
     desync_msg(format!("expected {expected}, got {got:?}"))
 }
 
-fn desync_msg(msg: String) -> Error {
+pub(crate) fn desync_msg(msg: String) -> Error {
     Error::Link(LinkError::Desync(msg))
 }

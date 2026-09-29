@@ -1,10 +1,12 @@
 //! MGMT choreographies: client policy over engine evidence (the walk and
 //! its verdicts live here by phase-2 ruling -- the engine only ships
-//! WireEvidence). Everything address-free; the register-touching halves
-//! (set_baud, CAL verify, SAVE guard) arrive with the common-block consts.
+//! WireEvidence). Register-touching halves (set_baud, cal_verify) name only
+//! the sec 5.4 common block; SAVE has no client-side guard by design (the
+//! servo self-gates and answers `access`).
 
 use osc_protocol::build;
-use osc_protocol::wire::{Id, Inst, MgmtOp, Opcode, ResultCode, UID_LEN};
+use osc_protocol::table;
+use osc_protocol::wire::{BaudRate, Id, Inst, MgmtOp, Opcode, ResultCode, UID_LEN};
 
 use crate::client::{Client, Reply};
 use crate::error::Error;
@@ -41,8 +43,8 @@ fn matches_prefix(uid: &[u8; UID_LEN], prefix: &[u8; UID_LEN], len: u8) -> bool 
 /// fleet-measured (2 ms still lost occasional subtrees mid-walk).
 const PROBE_SETTLE: std::time::Duration = std::time::Duration::from_millis(5);
 
-async fn settle() {
-    futures_timer::Delay::new(PROBE_SETTLE).await;
+async fn settle<P: Pipe>(c: &mut Client<P>) {
+    c.pause(PROBE_SETTLE).await;
 }
 
 fn with_bit(prefix: &[u8; UID_LEN], k: u8, v: bool) -> [u8; UID_LEN] {
@@ -53,10 +55,17 @@ fn with_bit(prefix: &[u8; UID_LEN], k: u8, v: bool) -> [u8; UID_LEN] {
     p
 }
 
+/// One discovered node: the UID that answered and the id it answered from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Found {
+    pub uid: Uid,
+    pub id: Id,
+}
+
 enum Verdict {
     /// One clean status carrying a full UID; unconfirmed until its children
     /// agree (superimposed twins can read back as one clean frame).
-    Candidate(Uid),
+    Candidate(Found),
     /// Garble, trailing energy, or multiple statuses: descend.
     Collision,
     /// Quiet subtree.
@@ -80,7 +89,10 @@ async fn probe<P: Pipe>(
             // A reply that does not extend the probe's own prefix is
             // superposition garbage wearing a clean CRC, not a matcher.
             if matches_prefix(&uid, prefix, len) {
-                Verdict::Candidate(Uid(uid))
+                Verdict::Candidate(Found {
+                    uid: Uid(uid),
+                    id: Id::new(s.id),
+                })
             } else {
                 Verdict::Collision
             }
@@ -88,7 +100,7 @@ async fn probe<P: Pipe>(
         _ => Verdict::Collision,
     };
     if matches!(verdict, Verdict::Collision) {
-        settle().await;
+        settle(c).await;
     }
     Ok(verdict)
 }
@@ -106,7 +118,7 @@ async fn probe_settled<P: Pipe>(
         if !matches!(verdict, Verdict::Empty) {
             return Ok(verdict);
         }
-        settle().await;
+        settle(c).await;
         verdict = probe(c, len, prefix).await?;
     }
     Ok(verdict)
@@ -116,7 +128,7 @@ async fn probe_settled<P: Pipe>(
 /// probes per servo. A full-depth collision verdict is retried (slot draws
 /// re-roll per probe); a leaf that never resolves is skipped rather than
 /// failing the walk.
-pub async fn discover<P: Pipe>(c: &mut Client<P>) -> Result<Vec<Uid>, Error> {
+pub async fn discover<P: Pipe>(c: &mut Client<P>) -> Result<Vec<Found>, Error> {
     // Roster-stability contract: two consecutive walks must agree. A walk
     // can only UNDERCOUNT (a parked fleet reads as silence; phantoms die at
     // the confirm probes), and the mute occasionally swallows subtrees
@@ -127,7 +139,7 @@ pub async fn discover<P: Pipe>(c: &mut Client<P>) -> Result<Vec<Uid>, Error> {
     const WALKS_CAP: usize = 5;
     let mut prev = walk(c).await?;
     for _ in 1..WALKS_CAP {
-        futures_timer::Delay::new(4 * PROBE_SETTLE).await;
+        c.pause(4 * PROBE_SETTLE).await;
         let next = walk(c).await?;
         if next == prev {
             return Ok(next);
@@ -137,24 +149,26 @@ pub async fn discover<P: Pipe>(c: &mut Client<P>) -> Result<Vec<Uid>, Error> {
     Ok(prev)
 }
 
-async fn walk<P: Pipe>(c: &mut Client<P>) -> Result<Vec<Uid>, Error> {
+async fn walk<P: Pipe>(c: &mut Client<P>) -> Result<Vec<Found>, Error> {
     const FULL: u8 = (UID_LEN * 8) as u8;
     const FULL_DEPTH_RETRIES: usize = 3;
-    let mut found = Vec::new();
+    let mut found: Vec<Found> = Vec::new();
     let mut stack = vec![(0u8, [0u8; UID_LEN])];
     while let Some((len, prefix)) = stack.pop() {
         match probe_settled(c, len, &prefix).await? {
             Verdict::Empty => {}
-            Verdict::Candidate(uid) if len == FULL => found.push(uid),
-            Verdict::Candidate(uid) => {
+            Verdict::Candidate(node) if len == FULL => found.push(node),
+            Verdict::Candidate(node) => {
                 // Confirm: the uid's own child must re-elect it and the
                 // sibling must be empty; anything else means the clean frame
                 // was superimposed twins -- descend normally.
-                let b = bit(&uid.0, len);
+                let b = bit(&node.uid.0, len);
                 let own = probe_settled(c, len + 1, &with_bit(&prefix, len, b)).await?;
                 let sib = probe_settled(c, len + 1, &with_bit(&prefix, len, !b)).await?;
                 match (own, sib) {
-                    (Verdict::Candidate(u2), Verdict::Empty) if u2 == uid => found.push(uid),
+                    (Verdict::Candidate(n2), Verdict::Empty) if n2.uid == node.uid => {
+                        found.push(n2)
+                    }
                     _ => {
                         stack.push((len + 1, with_bit(&prefix, len, false)));
                         stack.push((len + 1, with_bit(&prefix, len, true)));
@@ -166,8 +180,8 @@ async fn walk<P: Pipe>(c: &mut Client<P>) -> Result<Vec<Uid>, Error> {
                 // draws re-roll per probe, so retry before giving up.
                 let mut resolved = false;
                 for _ in 0..FULL_DEPTH_RETRIES {
-                    if let Verdict::Candidate(uid) = probe(c, len, &prefix).await? {
-                        found.push(uid);
+                    if let Verdict::Candidate(node) = probe(c, len, &prefix).await? {
+                        found.push(node);
                         resolved = true;
                         break;
                     }
@@ -183,8 +197,37 @@ async fn walk<P: Pipe>(c: &mut Client<P>) -> Result<Vec<Uid>, Error> {
             }
         }
     }
-    found.sort();
+    found.sort_by_key(|f| f.uid);
     Ok(found)
+}
+
+/// Whether anything answers a root ENUM probe at the current rate -- a
+/// collision counts: garble still means servos are present. Silence is
+/// re-probed settled (the walk's hardening) before trusting it.
+pub async fn bus_present<P: Pipe>(c: &mut Client<P>) -> Result<bool, Error> {
+    Ok(!matches!(
+        probe_settled(c, 0, &[0u8; UID_LEN]).await?,
+        Verdict::Empty
+    ))
+}
+
+/// Find the bus rate by ENUM probe: the 1M protocol default first, then the
+/// remaining rates ascending. Leaves the host at the found rate (at the last
+/// probed rate when nothing answered).
+pub async fn find_bus_baud<P: Pipe>(c: &mut Client<P>) -> Result<Option<BaudRate>, Error> {
+    const ORDER: [BaudRate; 4] = [
+        BaudRate::B1000000,
+        BaudRate::B500000,
+        BaudRate::B2000000,
+        BaudRate::B3000000,
+    ];
+    for rate in ORDER {
+        c.host_baud(rate).await?;
+        if bus_present(c).await? {
+            return Ok(Some(rate));
+        }
+    }
+    Ok(None)
 }
 
 /// Broadcast ASSIGN: the sole UID matcher takes `new_id` and acks from it.
@@ -197,8 +240,8 @@ pub async fn assign<P: Pipe>(c: &mut Client<P>, uid: &Uid, new_id: Id) -> Result
 }
 
 /// Broadcast CAL trains (>= 2 per protocol sec 9.3 boot guidance: the
-/// second train finishes weak-step chips). Convergence readback arrives
-/// with the common-block consts.
+/// second train finishes weak-step chips), blind: no readback. See
+/// [`cal_verify`] for the per-servo convergence trace.
 pub async fn cal<P: Pipe>(
     c: &mut Client<P>,
     trains: u8,
@@ -242,6 +285,78 @@ pub async fn rescue_sweep<P: Pipe>(
     ids: &[Id],
 ) -> Result<Vec<(Id, bool)>, Error> {
     c.rescue().await?;
+    ping_sweep(c, ids).await
+}
+
+/// Fleet baud migration, servo-first (protocol sec 8): every target acks
+/// the register write at the old rate and applies it deferred, then the
+/// host follows, then the ping sweep reports the reunion.
+pub async fn set_baud<P: Pipe>(
+    c: &mut Client<P>,
+    ids: &[Id],
+    rate: BaudRate,
+) -> Result<Vec<(Id, bool)>, Error> {
+    for &id in ids {
+        match c.write(id, table::BAUD_RATE_IDX, &[rate.as_idx()]).await {
+            Ok(()) => {}
+            // Indeterminate: the servo may have applied with the ack lost
+            // (silicon-observed), and a retry at the old rate can only
+            // garble an applied switch -- the reunion sweep is the verdict.
+            Err(Error::Timeout { .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    c.host_baud(rate).await?;
+    // sec 8 pacing: the write burst was cross-rate garble to every servo
+    // that already applied -- one settle of quiet lets parked resolvers
+    // starve out before the sweep asks for proof of life.
+    settle(c).await;
+    ping_sweep(c, ids).await
+}
+
+/// Per-servo trim trace from a CAL run: `trims[k]` is the applied total
+/// after train k+1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalTrace {
+    pub id: Id,
+    pub trims: Vec<i8>,
+}
+
+impl CalTrace {
+    /// Converged = the last two trains agreed (protocol sec 9.3: a train
+    /// that moves nothing has nothing left to move).
+    pub fn converged(&self) -> bool {
+        matches!(self.trims.as_slice(), [.., a, b] if a == b)
+    }
+}
+
+/// CAL with convergence readback: one broadcast train at a time, each
+/// listed servo's `trim_steps` sampled after every train.
+pub async fn cal_verify<P: Pipe>(
+    c: &mut Client<P>,
+    ids: &[Id],
+    trains: u8,
+    gap_us: u16,
+    gaps: u8,
+) -> Result<Vec<CalTrace>, Error> {
+    let mut traces: Vec<CalTrace> = ids
+        .iter()
+        .map(|&id| CalTrace {
+            id,
+            trims: Vec::with_capacity(trains as usize),
+        })
+        .collect();
+    for _ in 0..trains {
+        cal(c, 1, gap_us, gaps).await?;
+        for trace in &mut traces {
+            let b = c.read(trace.id, table::TRIM_STEPS, 1).await?;
+            trace.trims.push(*b.first().unwrap_or(&0) as i8);
+        }
+    }
+    Ok(traces)
+}
+
+async fn ping_sweep<P: Pipe>(c: &mut Client<P>, ids: &[Id]) -> Result<Vec<(Id, bool)>, Error> {
     let mut roster = Vec::with_capacity(ids.len());
     for &id in ids {
         let alive = match c.ping(id).await {
