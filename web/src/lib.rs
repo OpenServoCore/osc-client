@@ -10,9 +10,14 @@
 //! shipped package carries it; each servo's UID is derived from its id, so
 //! the same roster always discovers the same UIDs.
 
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod boot;
 #[cfg(target_arch = "wasm32")]
 mod client;
 mod descriptor;
+#[cfg(feature = "fake")]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod fake;
 mod types;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod uid;
@@ -49,6 +54,14 @@ fn version(fw: u16) -> Version {
     Version(major, minor, patch)
 }
 
+/// A `.bin`'s tinyboot tail (compatibility key, version, size), or why
+/// it has none.
+#[wasm_bindgen(js_name = parseImage)]
+pub fn parse_image(bytes: &[u8]) -> Result<Ts<ImageCheck>, JsError> {
+    let check = ImageCheck::from(osc_client::boot::Image::parse(bytes.to_vec()));
+    Ok(check.into_ts()?)
+}
+
 /// The reasons set in a `data_flags` byte, most urgent first.
 #[wasm_bindgen(js_name = dataReasons)]
 pub fn data_reasons(flags: u8) -> Result<Vec<Ts<DataReason>>, JsError> {
@@ -72,9 +85,138 @@ pub fn pos_lut_state_name(state: u8) -> Option<String> {
     osc_client::pos_lut::state::name(state).map(String::from)
 }
 
+/// The protocol default response deadline (protocol sec 7), us.
+#[wasm_bindgen(js_name = defaultResponseDeadlineUs)]
+pub fn default_response_deadline_us() -> u16 {
+    osc_protocol::wire::DEFAULT_RESPONSE_DEADLINE_US
+}
+
+/// The longest TEL row, bytes (protocol sec 5.6).
+#[wasm_bindgen(js_name = telRowBytesMax)]
+pub fn tel_row_bytes_max() -> u32 {
+    osc_protocol::tel::ROW_BYTES_MAX as u32
+}
+
+/// The chunks a TEL row copies at most.
+#[wasm_bindgen(js_name = telChunksMax)]
+pub fn tel_chunks_max() -> u32 {
+    osc_protocol::tel::CHUNKS_MAX as u32
+}
+
+/// The one rate a TEL burst streams at.
+#[wasm_bindgen(js_name = telBaud)]
+pub fn tel_baud() -> Result<Ts<BaudRate>, JsError> {
+    Ok(BaudRate::from(osc_protocol::tel::BAUD).into_ts()?)
+}
+
+/// Whether `chunks` make a row a burst arms with: even, inside the table,
+/// the first nonempty, at most `telRowBytesMax()` in all.
+#[wasm_bindgen(js_name = telChunksValid)]
+pub fn tel_chunks_valid(
+    #[wasm_bindgen(unchecked_param_type = "TelChunk[]")] chunks: JsValue,
+) -> Result<bool, JsError> {
+    let chunks: Vec<TelChunk> = serde_wasm_bindgen::from_value(chunks)?;
+    Ok(tel_chunks(&chunks).is_some_and(|c| c.valid()))
+}
+
+/// The descriptor fields a row of `chunks` carries, each where it sits in
+/// the row (a field wholly inside one chunk), in table order.
+#[wasm_bindgen(js_name = telColumns)]
+pub fn tel_columns(
+    d: &Descriptor,
+    #[wasm_bindgen(unchecked_param_type = "TelChunk[]")] chunks: JsValue,
+) -> Result<Vec<Ts<TelColumn>>, JsError> {
+    let chunks: Vec<TelChunk> = serde_wasm_bindgen::from_value(chunks)?;
+    let c =
+        tel_chunks(&chunks).ok_or_else(|| JsError::new("telColumns: more chunks than a row"))?;
+    Ok(columns(d, c)
+        .into_iter()
+        .map(|c| c.into_ts())
+        .collect::<Result<_, _>>()?)
+}
+
+/// The descriptor fields a row of `c` carries, in table order.
+fn columns(d: &Descriptor, c: osc_protocol::tel::Chunks) -> Vec<TelColumn> {
+    use osc_client::descriptor::Kind;
+    d.inner()
+        .fields
+        .iter()
+        .filter(|f| matches!(f.width, 1 | 2 | 4) && f.kind != Kind::Bytes)
+        .filter_map(|f| {
+            let offset = c.offset(f.addr, f.width)? as u16;
+            Some(TelColumn {
+                name: f.name.clone(),
+                offset,
+                width: f.width,
+                signed: f.kind == Kind::Int,
+            })
+        })
+        .collect()
+}
+
+/// One TEL stream frame payload split into head and rows (protocol sec
+/// 5.6); undefined when it cannot be a frame of `rowBytes` rows.
+#[wasm_bindgen(js_name = telStreamFrame)]
+pub fn tel_stream_frame(
+    #[wasm_bindgen(js_name = rowBytes)] row_bytes: u32,
+    payload: &[u8],
+) -> Result<Option<Ts<TelStreamFrame>>, JsError> {
+    Ok(
+        osc_protocol::tel::StreamFrame::parse(row_bytes as usize, payload)
+            .map(|f| TelStreamFrame::from(f).into_ts())
+            .transpose()?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tel_stream_frames_split_head_and_rows() {
+        use osc_protocol::tel::StreamFrame;
+        let p = [3, 1, 0x10, 0x00, 0x00, 0x01, 0x01, 0x01];
+        let f = TelStreamFrame::from(StreamFrame::parse(2, &p).unwrap());
+        assert_eq!((f.seq, f.last, f.tick), (3, true, 16));
+        assert_eq!(f.rows.as_slice(), [0x00, 0x01, 0x01, 0x01]);
+        assert!(StreamFrame::parse(4, &p[..6]).is_none());
+    }
+
+    /// A row's columns: the fields wholly inside a chunk, at their row
+    /// offsets, signed where the descriptor says.
+    #[test]
+    fn tel_columns_follow_the_chunks() {
+        let d = Descriptor::parse(include_str!("../../../descriptors/osc-servo/0.1.json")).unwrap();
+        let tick = d.field("duty_ticks").unwrap().addr;
+        let vbus = d.field("vbus_counts").unwrap().addr;
+        let chunks = [
+            TelChunk { addr: tick, len: 8 },
+            TelChunk { addr: vbus, len: 2 },
+        ];
+        let c = tel_chunks(&chunks).unwrap();
+        assert!(c.valid());
+        let cols: Vec<(String, u16, bool)> = columns(&d, c)
+            .into_iter()
+            .map(|c| (c.name, c.offset, c.signed))
+            .collect();
+        let want = [
+            ("duty_ticks", 0, true),
+            ("current_trough", 2, false),
+            ("i_tick_counts", 4, true),
+            ("vdiff_counts", 6, true),
+            ("vbus_counts", 8, false),
+        ];
+        assert_eq!(cols.len(), want.len());
+        for (got, (name, offset, signed)) in cols.iter().zip(want) {
+            assert_eq!(got, &(name.to_string(), offset, signed));
+        }
+        let wide = [TelChunk {
+            addr: tick,
+            len: 14,
+        }];
+        assert!(!tel_chunks(&wide).unwrap().valid());
+        assert!(tel_chunks(&[chunks[0]; 3]).is_none());
+    }
 
     #[test]
     fn pos_lut_mirrors_state_and_points() {

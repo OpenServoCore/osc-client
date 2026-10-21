@@ -58,23 +58,36 @@ pub struct Diag {
     pub uptime_ms: u32,
 }
 
+/// The adapter's INFO (link sec 4.1).
 #[derive(Debug, Clone, Copy, Serialize, Tsify)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkInfo {
-    pub version: u8,
+    /// Feature bits: 0 instrument, 1 rails, 2 adapter IAP, 3 tinyboot.
+    pub features: u16,
     pub ticks_per_us: u32,
-    /// Absent from a pre-v3 adapter.
-    #[tsify(optional)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub diag: Option<Diag>,
+    pub max_request: u16,
+    pub max_response: u16,
+    pub max_tb_payload: u16,
+    /// Bus mode: 0 osc, 1 tinyboot.
+    pub mode: u8,
+    pub bps: u32,
+    pub deadline_us: u16,
+    pub diag: Diag,
 }
 
 impl From<osc_client::session::LinkInfo> for LinkInfo {
     fn from(i: osc_client::session::LinkInfo) -> Self {
+        let d = i.diag;
         LinkInfo {
-            version: i.version,
+            features: i.features,
             ticks_per_us: i.ticks_per_us,
-            diag: i.diag.map(|d| Diag {
+            max_request: i.max_request,
+            max_response: i.max_response,
+            max_tb_payload: i.max_tb_payload,
+            mode: i.mode,
+            bps: i.bps,
+            deadline_us: i.deadline_us,
+            diag: Diag {
                 reset: d.reset,
                 phase: d.phase,
                 crash_seq: d.crash_seq,
@@ -84,7 +97,7 @@ impl From<osc_client::session::LinkInfo> for LinkInfo {
                 hse_fail: d.hse_fail,
                 resets: d.resets,
                 uptime_ms: d.uptime_ms,
-            }),
+            },
         }
     }
 }
@@ -120,12 +133,168 @@ impl From<&osc_client::mgmt::Found> for Found {
     }
 }
 
+/// One device `bootList` found waiting in its bootloader.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Tsify)]
+#[tsify(missing_as_null)]
+#[serde(rename_all = "camelCase")]
+pub struct BootRow {
+    /// The tinyboot id as hex, most significant byte first: a servo's is
+    /// the last 24 chars of its `Found.uid`.
+    pub uid: String,
+    /// The compatibility key an image must carry to install.
+    pub compat: u32,
+    /// Null when the device reports no app.
+    pub app_version: Option<Version>,
+    pub boot_version: Version,
+    /// App region, bytes.
+    pub capacity: u32,
+}
+
+impl From<&osc_client::boot::BootDevice> for BootRow {
+    fn from(d: &osc_client::boot::BootDevice) -> Self {
+        let i = d.info;
+        BootRow {
+            uid: crate::uid::boot_to_hex(&d.uid),
+            compat: i.compat,
+            app_version: (i.app_version != 0xFFFF).then(|| boot_version(i.app_version)),
+            boot_version: boot_version(i.boot_version),
+            capacity: i.capacity,
+        }
+    }
+}
+
+/// A packed 5.5.6 tinyboot version.
+fn boot_version(v: u16) -> Version {
+    let (major, minor, patch) = osc_client::boot::unpack_version(v);
+    Version(major, minor, patch)
+}
+
+/// `parseImage`'s verdict on a `.bin`: its tail's compatibility key and
+/// version, or why it carries no tinyboot tail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Tsify)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ImageCheck {
+    Ok {
+        compat: u32,
+        version: Version,
+        size: u32,
+    },
+    /// An ELF file: the `.bin` objcopy makes from it is the image.
+    Elf,
+    TooShort {
+        len: u32,
+    },
+    /// Not 2 bytes past a word.
+    Misaligned {
+        len: u32,
+    },
+}
+
+impl From<Result<osc_client::boot::Image, osc_client::boot::ImageError>> for ImageCheck {
+    fn from(r: Result<osc_client::boot::Image, osc_client::boot::ImageError>) -> Self {
+        use osc_client::boot::ImageError;
+        match r {
+            Ok(i) => ImageCheck::Ok {
+                compat: i.compat(),
+                version: boot_version(i.version()),
+                size: i.bytes().len() as u32,
+            },
+            Err(ImageError::Elf) => ImageCheck::Elf,
+            Err(ImageError::TooShort { len }) => ImageCheck::TooShort { len: len as u32 },
+            Err(ImageError::Misaligned { len }) => ImageCheck::Misaligned { len: len as u32 },
+        }
+    }
+}
+
+/// `bootInstall`'s verdict on the device. A broken link or a device that
+/// stops answering rejects instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Tsify)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum InstallVerdict {
+    Installed,
+    /// No clean answer to the id: absent, or the reply garbled.
+    NoDevice,
+    /// The image's key is not the device's; nothing erased.
+    Incompatible {
+        image: u32,
+        device: u32,
+    },
+    /// Image bytes over the app region's; nothing erased.
+    TooLarge {
+        size: u32,
+        capacity: u32,
+    },
+    /// The device's CRC over what it wrote is not the image's.
+    CrcMismatch {
+        image: u16,
+        device: u16,
+    },
+    /// The device refused a command. Past the erase it waits in its
+    /// bootloader for another install.
+    Status {
+        status: BootStatus,
+    },
+}
+
+impl From<osc_client::boot::InstallError> for InstallVerdict {
+    fn from(e: osc_client::boot::InstallError) -> Self {
+        use osc_client::boot::InstallError as E;
+        match e {
+            E::NoDevice => InstallVerdict::NoDevice,
+            E::Incompatible { image, device } => InstallVerdict::Incompatible { image, device },
+            E::TooLarge { size, capacity } => InstallVerdict::TooLarge { size, capacity },
+            E::CrcMismatch { image, device } => InstallVerdict::CrcMismatch { image, device },
+        }
+    }
+}
+
+/// A tinyboot reply status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub enum BootStatus {
+    Request,
+    Ok,
+    /// A flash erase or write failed.
+    WriteError,
+    CrcMismatch,
+    AddrOutOfBounds,
+    /// Not valid in the device's state.
+    Unsupported,
+    PayloadOverflow,
+    /// The image's key is not the bootloader's.
+    Incompatible,
+}
+
+impl From<osc_client::boot::Status> for BootStatus {
+    fn from(s: osc_client::boot::Status) -> Self {
+        use osc_client::boot::Status as S;
+        match s {
+            S::Request => BootStatus::Request,
+            S::Ok => BootStatus::Ok,
+            S::WriteError => BootStatus::WriteError,
+            S::CrcMismatch => BootStatus::CrcMismatch,
+            S::AddrOutOfBounds => BootStatus::AddrOutOfBounds,
+            S::Unsupported => BootStatus::Unsupported,
+            S::PayloadOverflow => BootStatus::PayloadOverflow,
+            S::Incompatible => BootStatus::Incompatible,
+        }
+    }
+}
+
 /// One ping-sweep verdict (the roster `setBaud` reports).
 #[derive(Debug, Clone, Copy, Serialize, Tsify)]
 #[serde(rename_all = "camelCase")]
 pub struct Alive {
     pub id: u8,
     pub alive: bool,
+}
+
+/// A servo `syncResponseDeadline` rewrote, with the value it held.
+#[derive(Debug, Clone, Copy, Serialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct DeadlineRewrite {
+    pub id: u8,
+    pub held: u16,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Tsify)]
@@ -307,9 +476,67 @@ pub struct TelBurst {
     pub trailing: bool,
 }
 
+/// One TEL stream frame payload split (protocol sec 5.6): the head and the
+/// rows (`rowBytes` each, the count from `LEN`).
+#[derive(Debug, Clone, Serialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct TelStreamFrame {
+    pub seq: u8,
+    pub last: bool,
+    /// The first row's `sample_tick`, low 16 bits: a dropped row or a lost
+    /// frame shows as a jump.
+    pub tick: u16,
+    #[tsify(type = "Uint8Array")]
+    pub rows: serde_bytes::ByteBuf,
+}
+
+impl From<osc_protocol::tel::StreamFrame<'_>> for TelStreamFrame {
+    fn from(f: osc_protocol::tel::StreamFrame<'_>) -> Self {
+        TelStreamFrame {
+            seq: f.seq,
+            last: f.last,
+            tick: f.tick,
+            rows: serde_bytes::ByteBuf::from(f.rows().flatten().copied().collect::<Vec<u8>>()),
+        }
+    }
+}
+
+/// One run of table bytes a TEL row copies (protocol sec 5.6): `len`
+/// bytes from `addr`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Tsify)]
+pub struct TelChunk {
+    pub addr: u16,
+    pub len: u16,
+}
+
+/// A row's chunks, at most `telChunksMax()`; a missing second is none.
+pub(crate) fn tel_chunks(c: &[TelChunk]) -> Option<osc_protocol::tel::Chunks> {
+    use osc_protocol::tel::{CHUNKS_MAX, Chunk, Chunks};
+    if c.len() > CHUNKS_MAX {
+        return None;
+    }
+    let at = |i: usize| {
+        c.get(i)
+            .map_or(Chunk::new(0, 0), |c| Chunk::new(c.addr, c.len))
+    };
+    Some(Chunks::two(at(0), at(1)))
+}
+
+/// A descriptor field a TEL row carries: where it sits in the row.
+#[derive(Debug, Clone, Serialize, Tsify)]
+#[serde(rename_all = "camelCase")]
+pub struct TelColumn {
+    pub name: String,
+    pub offset: u16,
+    pub width: u16,
+    pub signed: bool,
+}
+
 /// A recorded fast-tick track for the simulated adapter: one column per
-/// `TelSample` field, all the same length, in device counts as captured
-/// (`windowValid` is 0/1). Plain `number[]` columns are accepted too.
+/// field, all the same length, in device counts as captured (`windowValid`
+/// is 0/1): the tick block's (`current` the held current, `dutyQ15` the
+/// applied duty) and the rail estimate `vbus`. Plain `number[]` columns
+/// are accepted too.
 #[cfg(feature = "fake")]
 #[derive(Debug, Clone, Deserialize, Tsify)]
 #[serde(rename_all = "camelCase")]
@@ -342,9 +569,12 @@ pub struct Track {
 
 /// One `fakeWithTracks` roster entry: a servo id, optionally playing a
 /// track back, optionally factory-fresh (never calibrated, identified or
-/// saved: every `data_flags` reason set) instead of stamped.
+/// saved: every `data_flags` reason set) instead of stamped, optionally
+/// with its winding thermometer off or pinned in the derate band or
+/// holding another response deadline, optionally a board that carries
+/// only its bootloader or one whose next erase or write fails.
 #[cfg(feature = "fake")]
-#[derive(Debug, Clone, Deserialize, Tsify)]
+#[derive(Debug, Clone, Default, Deserialize, Tsify)]
 #[serde(rename_all = "camelCase")]
 pub struct FakeServo {
     pub id: u8,
@@ -353,6 +583,31 @@ pub struct FakeServo {
     #[tsify(optional)]
     #[serde(default)]
     pub virgin: bool,
+    /// The winding thermometer of a calibrated servo (default "on").
+    #[tsify(optional, type = "\"on\" | \"off\" | \"derating\"")]
+    #[serde(default)]
+    pub therm: osc_client::fake::Therm,
+    /// The response deadline the servo holds at connect, in RAM only
+    /// (default the protocol's).
+    #[tsify(optional)]
+    pub response_deadline_us: Option<u16>,
+    /// No app: the board waits in its bootloader at the 0.5 M default and
+    /// no osc id answers until an install. Its app then answers at `id`.
+    #[tsify(optional)]
+    #[serde(default)]
+    pub bootloader: bool,
+    /// Its bootloader answers the next such command `writeError`, the
+    /// work undone.
+    #[tsify(optional)]
+    pub fail_next: Option<FakeFail>,
+}
+
+#[cfg(feature = "fake")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Tsify)]
+#[serde(rename_all = "lowercase")]
+pub enum FakeFail {
+    Erase,
+    Write,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Tsify)]
