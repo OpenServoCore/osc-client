@@ -13,7 +13,7 @@ use osc_client::descriptor as desc;
 use osc_client::pipe::Pipe;
 use osc_client::webusb::{UsbDevice, WebUsbPipe};
 use osc_client::{
-    Client, Error, Id, Inst, Opcode, Outcome, ResultCode, common, data_state, mgmt, pos_lut, stamp,
+    Client, Error, Id, Inst, Opcode, Outcome, ResultCode, common, mgmt, pos_lut, store_state,
 };
 use osc_protocol::build;
 use tsify::{Ts, Tsify};
@@ -26,8 +26,8 @@ use crate::descriptor::Descriptor;
 #[cfg(feature = "fake")]
 use crate::types::FakeServo;
 use crate::types::{
-    Alive, BaudRate, BootRow, DataState, DeadlineRewrite, Found, Health, Identity, InstallVerdict,
-    LinkInfo, Ping, PosLut, Rails, StampVerdict, TelBurst, TelChunk, tel_chunks,
+    Alive, BaudRate, BootRow, DeadlineRewrite, Found, Health, Identity, InstallVerdict, LinkInfo,
+    Ping, PosLut, Rails, StoreState, TelBurst, TelChunk, tel_chunks,
 };
 
 /// Floor under `setGuard`: below this the watchdog would fire inside a
@@ -185,30 +185,14 @@ impl OscClient {
         Ok(())
     }
 
-    /// `data_flags` and `fault_code` decoded: the reasons closed loop is
-    /// refused, most urgent first, with the operator line.
-    #[wasm_bindgen(js_name = dataState)]
-    pub async fn data_state(&self, id: u8, d: &Descriptor) -> Result<Ts<DataState>, JsError> {
-        let s = cmd!(self, |c| data_state::read(c, Id::new(id), d.inner())
+    /// `status_flags`, `refused_modes` and `fault_code` decoded: the
+    /// images on their defaults, unsaved changes and the modes the belt
+    /// refuses, with the operator lines.
+    #[wasm_bindgen(js_name = storeState)]
+    pub async fn store_state(&self, id: u8, d: &Descriptor) -> Result<Ts<StoreState>, JsError> {
+        let s = cmd!(self, |c| store_state::read(c, Id::new(id), d.inner())
             .await?);
-        Ok(DataState::from(s).into_ts()?)
-    }
-
-    /// The stored `plant_stamp` beside the stamp the live covered set
-    /// computes to (the descriptor's `stamp` recipe), over the position table
-    /// points the kernel applies.
-    #[wasm_bindgen(js_name = plantStamp)]
-    pub async fn plant_stamp(&self, id: u8, d: &Descriptor) -> Result<Ts<StampVerdict>, JsError> {
-        let v = cmd!(self, |c| stamp::verdict(c, Id::new(id), d.inner()).await?);
-        Ok(StampVerdict::from(v).into_ts()?)
-    }
-
-    /// Stamp the set the servo holds now; resolves to the stamp written.
-    /// The servo verifies it only with torque off - under torque it lands
-    /// unverified and STAMP_MISMATCH waits for the next torque-off
-    /// checkpoint.
-    pub async fn restamp(&self, id: u8, d: &Descriptor) -> Result<u16, JsError> {
-        Ok(cmd!(self, |c| stamp::restamp(c, Id::new(id), d.inner()).await?))
+        Ok(StoreState::from(s).into_ts()?)
     }
 
     /// The position table as the servo holds it: every page FETCHed, with
@@ -226,9 +210,9 @@ impl OscClient {
     }
 
     /// STORE the 256 points, COMMIT and read them back: resolves once the
-    /// table is LIVE point for point, rejects with the servo's reason (ends,
-    /// shape, torque). Torque must be off. Never stamps: the COMMIT
-    /// checkpoint leaves STAMP_MISMATCH until the set is re-identified.
+    /// table is LIVE point for point (IDENTITY when every point is zero),
+    /// rejects with the servo's reason (ends, shape, torque). Torque must
+    /// be off. The servo reads unsaved after it until SAVE.
     #[wasm_bindgen(js_name = writePosLut)]
     pub async fn write_pos_lut(
         &self,
@@ -248,7 +232,7 @@ impl OscClient {
         Ok(())
     }
 
-    /// The identity as a LIVE all-zero table.
+    /// Back to IDENTITY: an all-zero table STOREd and COMMITted.
     #[wasm_bindgen(js_name = clearPosLut)]
     pub async fn clear_pos_lut(&self, id: u8, d: &Descriptor) -> Result<(), JsError> {
         cmd!(self, |c| pos_lut::clear(c, Id::new(id), d.inner()).await?);
@@ -437,7 +421,7 @@ impl OscClient {
 impl OscClient {
     /// A fleet of `ids` on a simulated bus, already past GET_INFO. No hardware,
     /// no user gesture; each servo's UID is derived from its id, and every
-    /// servo boots calibrated, identified and stamped (`dataState` clean).
+    /// servo boots calibrated, identified and saved (`storeState` loaded).
     pub async fn fake(
         #[wasm_bindgen(unchecked_param_type = "number[]")] ids: Vec<u8>,
     ) -> Result<OscClient, JsError> {
@@ -456,8 +440,8 @@ impl OscClient {
     /// telemetry registers show captured data instead of the synthetic
     /// ramp; columns must be non-empty and equal in length), `virgin`
     /// for a factory-fresh servo that has never been calibrated,
-    /// identified or saved, `therm` ("on", "off" or "derating") for a
-    /// calibrated servo's winding thermometer, `responseDeadlineUs` for
+    /// identified or saved, `therm` ("on" or "off") for a calibrated
+    /// servo's winding estimate, `responseDeadlineUs` for
     /// a servo holding another deadline than the protocol default,
     /// `bootloader` for a board that carries only its bootloader, and
     /// `failNext` ("erase" or "write") for a bootloader that fails its next
