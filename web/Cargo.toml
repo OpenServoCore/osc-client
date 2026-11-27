@@ -16,6 +16,7 @@ fake = ["osc-client/fake-adapter"]
 
 [dependencies]
 osc-client           = { path = "..", default-features = false, features = ["webusb"] }
+osc-ident-inputs     = { git = "https://github.com/OpenServoCore/osc-ident", branch = "main", features = ["tsify"] }
 osc-protocol         = { git = "https://github.com/OpenServoCore/osc-protocol", branch = "main" }
 serde                = { version = "1", features = ["derive"] }
 serde_bytes          = "0.11"
@@ -31,3 +32,4 @@ wasm-bindgen-futures = "0.4"
 
 [dev-dependencies]
 futures-lite = "2"
+serde_json   = "1"
