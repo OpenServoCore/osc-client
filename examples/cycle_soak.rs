@@ -11,13 +11,14 @@ use osc_client::cyclic::{Cycle, Group, Telemetry};
 use osc_client::nusb::NusbPipe;
 use osc_client::{Id, ResultCode};
 use osc_servo_abi::table;
-use osc_servo_abi::table::control::addr::lifecycle::GOAL_POSITION;
+use osc_servo_abi::table::control::field::lifecycle::GOAL_POSITION;
 
 const PROFILE_SLOT0: u16 = table::PROFILE_BASE_ADDR;
 
-/// Span word encoding: `[addr:10][count:6]`.
-const fn span_word(addr: u16, count: u16) -> u16 {
-    (addr << 6) | count
+fn span_word(addr: u16, count: u8) -> u16 {
+    table::profile::SpanWord::new(addr, count)
+        .expect("span within the word's bits")
+        .to_bits()
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -37,12 +38,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let telemetry = match mode.as_str() {
         "span" => Telemetry::Span {
             ids: ids.clone(),
-            addr: GOAL_POSITION,
-            count: 4,
+            addr: GOAL_POSITION.addr(),
+            count: GOAL_POSITION.width(),
         },
         "profile" => {
             let words = [
-                span_word(GOAL_POSITION, 4),
+                span_word(GOAL_POSITION.addr(), GOAL_POSITION.width()),
                 span_word(table::addr::telemetry::common::FAULT_FLAGS, 2),
             ];
             let mut spans = Vec::new();
@@ -61,8 +62,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let cycle = Cycle::new(
         vec![Group {
-            addr: GOAL_POSITION,
-            count: 4,
+            addr: GOAL_POSITION.addr(),
+            count: GOAL_POSITION.width(),
             ids: ids.clone(),
         }],
         telemetry,

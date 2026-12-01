@@ -12,6 +12,20 @@ use crate::client::Client;
 use crate::error::{Error, LinkError};
 use crate::pipe::Pipe;
 
+use table::field::config::common as cfg;
+use table::field::identity::common as ident;
+use table::field::telemetry::common as tel;
+
+/// The identity front, `model_number` to `hardware_revision`.
+const IDENTITY_LEN: u16 =
+    ident::HARDWARE_REVISION.addr() + ident::HARDWARE_REVISION.width() - ident::MODEL_NUMBER.addr();
+/// The health front, `fault_flags` to `framing_drop_count`.
+const HEALTH_LEN: u16 =
+    tel::FRAMING_DROP_COUNT.addr() + tel::FRAMING_DROP_COUNT.width() - tel::FAULT_FLAGS.addr();
+/// The two transport counters.
+const COUNTERS_LEN: u16 =
+    tel::FRAMING_DROP_COUNT.addr() + tel::FRAMING_DROP_COUNT.width() - tel::CRC_FAIL_COUNT.addr();
+
 /// CONFIG-COMMON identity front (RO).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Identity {
@@ -35,10 +49,8 @@ pub struct Health {
 }
 
 pub async fn identity<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<Identity, Error> {
-    let b = c
-        .read(id, table::addr::identity::common::MODEL_NUMBER, 9)
-        .await?;
-    if b.len() < 9 {
+    let b = c.read(id, ident::MODEL_NUMBER.addr(), IDENTITY_LEN).await?;
+    if b.len() < IDENTITY_LEN as usize {
         return Err(short("identity"));
     }
     let fw = u16::from_le_bytes([b[2], b[3]]);
@@ -53,15 +65,13 @@ pub async fn identity<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<Identity, Er
 
 pub async fn health<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<Health, Error> {
     c.check_layout(id).await?;
-    let b = c
-        .read(id, table::addr::telemetry::common::FAULT_FLAGS, 12)
-        .await?;
-    if b.len() < 12 {
+    let b = c.read(id, tel::FAULT_FLAGS.addr(), HEALTH_LEN).await?;
+    if b.len() < HEALTH_LEN as usize {
         return Err(short("health"));
     }
     Ok(Health {
         fault_flags: b[0],
-        unsaved: b[1] & table::telemetry::STATUS_FLAG_UNSAVED != 0,
+        unsaved: b[1] & table::telemetry::StatusFlags::UNSAVED.bits() != 0,
         trim_steps: b[2] as i8,
         crc_fail_count: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
         framing_drop_count: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
@@ -74,8 +84,8 @@ pub async fn clear_counters<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<(), Er
     c.check_layout(id).await?;
     c.write(
         id,
-        table::addr::telemetry::common::CRC_FAIL_COUNT,
-        &[0u8; 8],
+        tel::CRC_FAIL_COUNT.addr(),
+        &[0u8; COUNTERS_LEN as usize],
     )
     .await
 }
@@ -96,19 +106,19 @@ pub async fn sync_response_deadline<P: Pipe>(
     let mut rewritten = Vec::new();
     for &id in ids {
         let b = c
-            .read(id, table::addr::config::common::RESPONSE_DEADLINE_US, 2)
+            .read(
+                id,
+                cfg::RESPONSE_DEADLINE_US.addr(),
+                cfg::RESPONSE_DEADLINE_US.width(),
+            )
             .await?;
         let [lo, hi, ..] = b[..] else {
             return Err(short("response deadline"));
         };
         let held = u16::from_le_bytes([lo, hi]);
         if held != us {
-            c.write(
-                id,
-                table::addr::config::common::RESPONSE_DEADLINE_US,
-                &us.to_le_bytes(),
-            )
-            .await?;
+            c.write(id, cfg::RESPONSE_DEADLINE_US.addr(), &us.to_le_bytes())
+                .await?;
             rewritten.push((id, held));
         }
     }

@@ -19,7 +19,7 @@ use osc_client::nusb::NusbPipe;
 use osc_client::{Error, Id};
 use osc_servo_abi::baud::BaudRate;
 use osc_servo_abi::table;
-use osc_servo_abi::table::control::addr::lifecycle::GOAL_POSITION;
+use osc_servo_abi::table::control::field::lifecycle::GOAL_POSITION;
 
 fn ids(args: &[String]) -> Result<Vec<Id>, Box<dyn std::error::Error>> {
     let out: Result<Vec<u8>, _> = args.iter().map(|a| a.parse::<u8>()).collect();
@@ -130,7 +130,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let targets = ids(&rest[1..])?;
             let mut bad = 0u32;
             for i in 0..n {
-                let chain = c.gread(&targets, GOAL_POSITION, 4)?;
+                let chain = c.gread(&targets, GOAL_POSITION.addr(), GOAL_POSITION.width())?;
                 let clean = chain.timeout_slot.is_none()
                     && chain.statuses.len() == targets.len()
                     && chain

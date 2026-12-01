@@ -10,7 +10,7 @@ use futures_lite::future;
 use osc_adapter_link::record::{self as rec, ExchangeResult};
 use osc_adapter_link::request::{Command, Outcome, TbExpect};
 use osc_protocol::build;
-use osc_protocol::wire::{Id, Inst, Opcode, ResultCode};
+use osc_protocol::wire::{Id, Inst, MAX_PAYLOAD, Opcode, ResultCode};
 use osc_servo_abi::baud::BaudRate;
 use osc_servo_abi::table;
 use osc_servo_abi::version::unpack_version;
@@ -453,7 +453,7 @@ impl<P: Pipe> Client<P> {
 
     /// Read `[lo, hi)` in as many status-frame-sized READs as it takes.
     pub async fn read_span(&mut self, id: Id, lo: u16, hi: u16) -> Result<Vec<u8>, Error> {
-        const CHUNK: u16 = 252;
+        const CHUNK: u16 = MAX_PAYLOAD as u16;
         let mut out = Vec::with_capacity(hi.saturating_sub(lo) as usize);
         let mut addr = lo;
         while addr < hi {

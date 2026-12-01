@@ -11,7 +11,8 @@ use serde::Deserialize;
 
 use osc_servo_abi::version::unpack_version;
 
-pub const FORMAT: u8 = 2;
+pub const FORMAT: u8 = osc_servo_abi::descriptors::FORMAT as u8;
+const _: () = assert!(osc_servo_abi::descriptors::FORMAT <= u8::MAX as u32);
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Descriptor {

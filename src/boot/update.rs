@@ -19,7 +19,7 @@ use crate::session::BusMode;
 
 /// The bootloader's id is the chip's 96-bit ESIG, the osc UID's first 12
 /// bytes (tinyboot-ch32 `hal::esig::uid`, servo-ch32 `hal::esig::uid`).
-pub const CHIP_UID: usize = 12;
+pub const CHIP_UID: usize = osc_servo_abi::device::CHIP_UID_LEN;
 
 /// From a Reset to the app answering: tinyboot-core's hand-off CRC over the
 /// stored image, at most the osc-dev-v006 APP region (boot memory.x), then
@@ -118,12 +118,7 @@ pub struct BootDevice {
 
 /// Every rate an app may answer at: the wire's rates and the rescue rate.
 fn sweep_rates() -> Vec<BaudRate> {
-    let mut rates = vec![
-        BaudRate::B500000,
-        BaudRate::B1000000,
-        BaudRate::B2000000,
-        BaudRate::B3000000,
-    ];
+    let mut rates = BaudRate::ALL.to_vec();
     if !rates.contains(&BaudRate::RESCUE) {
         rates.push(BaudRate::RESCUE);
     }

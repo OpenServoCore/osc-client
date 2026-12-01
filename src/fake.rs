@@ -8,7 +8,7 @@ use osc_integration::sim::{RamStore, Sim, WireFrame};
 use osc_protocol::wire::{Id, UID_LEN};
 use osc_servo_abi::baud::BaudRate;
 use osc_servo_abi::table::ControlTable;
-use osc_servo_core::estimator::thermal::{self, NtcCfg, UNSET_CC, flag};
+use osc_servo_core::estimator::thermal::{self, NtcCfg, ThermFlags, UNSET_CC};
 use osc_servo_core::kernel::belt;
 use osc_servo_core::kernel::phases::loops::limits::{
     FoldIn, LimitState, SLOW_PERIOD_MS, tau_shift, yield_current_or_cap,
@@ -18,7 +18,7 @@ use crate::pipe::{Pipe, PipeError};
 
 pub use osc_integration::plant::duty_counts;
 pub use osc_integration::sim::{TelSample, tel_sample};
-pub use osc_servo_abi::table::telemetry::{TelemetryTick, tick_flag};
+pub use osc_servo_abi::table::telemetry::{TelemetryTick, TickFlags};
 
 /// The dev board's own facts, one real SG90's calibration dumped off it and
 /// a bench MG90's identified motor: what a simulated servo needs to read
@@ -123,9 +123,12 @@ impl Winding {
                 let tau_s = heat_tau_s(t.config.thermal.thermal_tau_s);
                 self.heat += (self.i_sq_mean - self.heat) * -(-dt_s / tau_s).exp_m1();
                 let t_cc = base as i32 + thermal::rise_cc(self.heat as u32, th.th_rise_q016);
-                (t_cc.clamp(i16::MIN as i32 + 1, i16::MAX as i32) as i16, 0)
+                (
+                    t_cc.clamp(i16::MIN as i32 + 1, i16::MAX as i32) as i16,
+                    ThermFlags::empty(),
+                )
             }
-            _ => (UNSET_CC, flag::UNSET),
+            _ => (UNSET_CC, ThermFlags::UNSET),
         };
         let mut limits = LimitState::new();
         let mut lim = lim;

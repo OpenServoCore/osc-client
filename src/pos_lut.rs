@@ -1,9 +1,9 @@
 //! Position table, the host half of the firmware's `pos_lut` module: the
 //! 256-point table behind the CONTROL window (`pos_lut_page`, `pos_lut_cmd`,
 //! `pos_lut_points`, `pos_lut_state`), STOREd a page at a time, COMMITted as
-//! one, FETCHed back. The window fields come from the descriptor; the grid,
-//! the page size and the state and command values mirror the servo core
-//! (pinned against it by the fake-adapter test).
+//! one, FETCHed back. The window fields come from the descriptor. The grid,
+//! the page size and the state and command values come from
+//! `osc_servo_abi::pos_lut`.
 
 use std::fmt;
 use std::time::Duration;
@@ -21,42 +21,15 @@ pub const VERDICT_WAIT: Duration = Duration::from_millis(20);
 pub const VERDICT_TICK: Duration = Duration::from_millis(1);
 const VERDICT_TRIES: u32 = (VERDICT_WAIT.as_millis() / VERDICT_TICK.as_millis()) as u32;
 
-/// Host-written points; the fixed last point has no page.
-pub const INTERVALS: usize = 256;
+pub use osc_servo_abi::pos_lut::{INTERVALS, PAGE_POINTS, PAGES, cmd};
 /// Raw counts per interval.
-pub const GRID: u16 = 16;
-pub const PAGE_POINTS: usize = 32;
-pub const PAGES: usize = INTERVALS / PAGE_POINTS;
+pub const GRID: u16 = osc_servo_abi::pos_lut::GRID as u16;
 
 /// `pos_lut_state` values.
 pub mod state {
-    pub const IDENTITY: u8 = 0;
-    /// Pages landed since the last COMMIT; the kernel applies the identity.
-    pub const LOADING: u8 = 1;
-    pub const LIVE: u8 = 2;
-    pub const REJECT_TORQUE: u8 = 3;
-    pub const REJECT_ENDS: u8 = 4;
-    pub const REJECT_SHAPE: u8 = 5;
-
-    pub fn name(state: u8) -> Option<&'static str> {
-        Some(match state {
-            IDENTITY => "IDENTITY",
-            LOADING => "LOADING",
-            LIVE => "LIVE",
-            REJECT_TORQUE => "REJECT_TORQUE",
-            REJECT_ENDS => "REJECT_ENDS",
-            REJECT_SHAPE => "REJECT_SHAPE",
-            _ => return None,
-        })
-    }
-}
-
-/// `pos_lut_cmd` values; a committed write carrying one runs it.
-pub mod cmd {
-    pub const NONE: u8 = 0;
-    pub const STORE: u8 = 1;
-    pub const FETCH: u8 = 2;
-    pub const COMMIT: u8 = 3;
+    pub use osc_servo_abi::pos_lut::state::{
+        IDENTITY, LIVE, LOADING, REJECT_ENDS, REJECT_SHAPE, REJECT_TORQUE, name,
+    };
 }
 
 /// Why a table did not go live.
@@ -371,27 +344,5 @@ mod tests {
         assert!(
             matches!(Window::resolve(&d), Err(Error::Descriptor(m)) if m.contains("pos_lut_state"))
         );
-    }
-
-    /// The grid, the window and the state and command values are the servo
-    /// core's, not a second opinion.
-    #[cfg(feature = "fake-adapter")]
-    #[test]
-    fn grid_window_and_values_are_the_servo_cores() {
-        use osc_servo_core::pos_lut as fw;
-        assert_eq!(INTERVALS, fw::INTERVALS);
-        assert_eq!(GRID as usize, fw::GRID);
-        assert_eq!(PAGE_POINTS, fw::PAGE_POINTS);
-        assert_eq!(PAGES, fw::PAGES);
-        assert_eq!(state::IDENTITY, fw::state::IDENTITY);
-        assert_eq!(state::LOADING, fw::state::LOADING);
-        assert_eq!(state::LIVE, fw::state::LIVE);
-        assert_eq!(state::REJECT_TORQUE, fw::state::REJECT_TORQUE);
-        assert_eq!(state::REJECT_ENDS, fw::state::REJECT_ENDS);
-        assert_eq!(state::REJECT_SHAPE, fw::state::REJECT_SHAPE);
-        assert_eq!(cmd::NONE, fw::cmd::NONE);
-        assert_eq!(cmd::STORE, fw::cmd::STORE);
-        assert_eq!(cmd::FETCH, fw::cmd::FETCH);
-        assert_eq!(cmd::COMMIT, fw::cmd::COMMIT);
     }
 }

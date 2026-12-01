@@ -4,8 +4,8 @@
 //! changed since SAVE, and which modes the kernel's belt refuses on the
 //! constants it holds. The store bits are information and refuse nothing;
 //! only the belt refuses a mode, and it latches `fault::CONFIG` when one is
-//! asked for. Bits and codes mirror the servo core (pinned against it by
-//! the fake-adapter test); the texts are what an operator sees.
+//! asked for. Bits and codes are the table's (`StatusFlags`, `ModeSet`,
+//! `FaultCode`); the texts are what an operator sees.
 
 use osc_protocol::wire::Id;
 use osc_servo_abi::table;
@@ -15,36 +15,41 @@ use crate::descriptor::Descriptor;
 use crate::error::{Error, LinkError};
 use crate::pipe::Pipe;
 
-pub use osc_servo_abi::table::telemetry::{
-    STATUS_FLAG_CALIB_DEFAULTS as CALIB_DEFAULTS, STATUS_FLAG_CONFIG_DEFAULTS as CONFIG_DEFAULTS,
-    STATUS_FLAG_UNSAVED as UNSAVED, STATUS_SAVE_CLEARS as SAVE_CLEARS,
-};
+use osc_servo_abi::table::telemetry::StatusFlags;
 
-/// `fault_code`: the kernel's latched fault kinds.
+/// `status_flags` bits, as the byte a read returns.
+pub const UNSAVED: u8 = StatusFlags::UNSAVED.bits();
+pub const CONFIG_DEFAULTS: u8 = StatusFlags::CONFIG_DEFAULTS.bits();
+pub const CALIB_DEFAULTS: u8 = StatusFlags::CALIB_DEFAULTS.bits();
+pub const SAVE_CLEARS: u8 = StatusFlags::SAVE_CLEARS.bits();
+
+/// `fault_code`: the kernel's latched fault kinds, as the byte a read
+/// returns.
 pub mod fault {
-    pub const NONE: u8 = 0;
-    pub const OVER_CURRENT: u8 = 1;
-    pub const OVER_TEMP: u8 = 2;
-    pub const STALL: u8 = 3;
-    pub const POSITION_ERROR: u8 = 4;
-    pub const SENSOR: u8 = 5;
+    use osc_servo_abi::table::telemetry::FaultCode;
+
+    pub const NONE: u8 = FaultCode::None as u8;
+    pub const OVER_CURRENT: u8 = FaultCode::OverCurrent as u8;
+    pub const OVER_TEMP: u8 = FaultCode::OverTemp as u8;
+    pub const STALL: u8 = FaultCode::Stall as u8;
+    pub const POSITION_ERROR: u8 = FaultCode::PositionError as u8;
+    pub const SENSOR: u8 = FaultCode::Sensor as u8;
     /// An enable refused by the kernel's belt: Ke, the current cap or the
     /// speed ceiling unset.
-    pub const CONFIG: u8 = 7;
+    pub const CONFIG: u8 = FaultCode::Config as u8;
     /// The bus fell silent under torque for `bus_deadman_ticks`.
-    pub const DEADMAN: u8 = 9;
+    pub const DEADMAN: u8 = FaultCode::Deadman as u8;
 
     pub fn name(code: u8) -> Option<&'static str> {
-        Some(match code {
-            NONE => "none",
-            OVER_CURRENT => "over_current",
-            OVER_TEMP => "over_temp",
-            STALL => "stall",
-            POSITION_ERROR => "position_error",
-            SENSOR => "sensor",
-            CONFIG => "config",
-            DEADMAN => "deadman",
-            _ => return None,
+        Some(match FaultCode::from_u8(code)? {
+            FaultCode::None => "none",
+            FaultCode::OverCurrent => "over_current",
+            FaultCode::OverTemp => "over_temp",
+            FaultCode::Stall => "stall",
+            FaultCode::PositionError => "position_error",
+            FaultCode::Sensor => "sensor",
+            FaultCode::Config => "config",
+            FaultCode::Deadman => "deadman",
         })
     }
 }
@@ -223,28 +228,21 @@ mod tests {
         assert_eq!(SAVE_CLEARS, 0b111);
     }
 
-    /// The bits and codes are the servo core's, not a second opinion.
+    /// The belt's refusals sit at the modes' bits of `refused_modes`.
     #[cfg(feature = "fake-adapter")]
     #[test]
-    fn bits_and_codes_are_the_servo_cores() {
+    fn the_belts_bits_are_the_modes() {
         use osc_servo_abi::table::control::Mode;
+        use osc_servo_abi::table::telemetry::ModeSet;
         use osc_servo_core::kernel::belt;
-        use osc_servo_core::kernel::phases::loops::faults as fwf;
         assert_eq!(
             belt::KE_UNSET,
-            1 << Mode::Velocity as u8 | 1 << Mode::Position as u8
+            ModeSet::of(Mode::Velocity) | ModeSet::of(Mode::Position)
         );
         assert_eq!(
             belt::LIMITS_UNSET,
-            belt::KE_UNSET | 1 << Mode::Current as u8
+            belt::KE_UNSET | ModeSet::of(Mode::Current)
         );
-        assert_eq!(fault::NONE, fwf::CODE_NONE);
-        assert_eq!(fault::OVER_CURRENT, fwf::CODE_OVER_CURRENT);
-        assert_eq!(fault::OVER_TEMP, fwf::CODE_OVER_TEMP);
-        assert_eq!(fault::STALL, fwf::CODE_STALL);
-        assert_eq!(fault::POSITION_ERROR, fwf::CODE_POSITION_ERROR);
-        assert_eq!(fault::SENSOR, fwf::CODE_SENSOR);
-        assert_eq!(fault::CONFIG, fwf::CODE_CONFIG);
-        assert_eq!(fault::DEADMAN, fwf::CODE_DEADMAN);
+        assert_eq!((fault::CONFIG, fault::DEADMAN), (7, 9));
     }
 }

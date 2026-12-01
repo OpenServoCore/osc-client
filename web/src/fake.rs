@@ -2,7 +2,7 @@
 //! [`FakePipe`], target-independent so native tests run it.
 
 use osc_client::boot::{Cmd, Status};
-use osc_client::fake::{FakePipe, TelSample, TelemetryTick, duty_counts, tick_flag, uid_of};
+use osc_client::fake::{FakePipe, TelSample, TelemetryTick, TickFlags, duty_counts, uid_of};
 
 use crate::types::{FakeFail, FakeServo, Track};
 
@@ -85,9 +85,9 @@ fn track_rows(t: Track) -> Result<Vec<TelSample>, String> {
                 vbus_raw: t.vbus_raw[i],
                 ntc_raw: t.ntc_raw[i],
                 tick_flags: if t.window_valid[i] != 0 {
-                    tick_flag::I_VALID
+                    TickFlags::I_VALID
                 } else {
-                    0
+                    TickFlags::empty()
                 },
                 ..Default::default()
             },

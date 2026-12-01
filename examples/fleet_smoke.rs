@@ -5,7 +5,7 @@
 use osc_client::blocking::Client;
 use osc_client::nusb::NusbPipe;
 use osc_client::{Error, Id};
-use osc_servo_abi::table::control::addr::lifecycle::GOAL_POSITION;
+use osc_servo_abi::table::control::field::lifecycle::GOAL_POSITION;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut c = Client::connect(NusbPipe::open()?)?;
@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if fleet.len() > 1 {
-        let chain = c.gread(&fleet, GOAL_POSITION, 4)?;
+        let chain = c.gread(&fleet, GOAL_POSITION.addr(), GOAL_POSITION.width())?;
         println!(
             "chain: {} statuses, timeout_slot {:?}",
             chain.statuses.len(),

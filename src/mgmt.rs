@@ -5,7 +5,7 @@
 //! servo self-gates and answers `access`).
 
 use osc_protocol::build;
-use osc_protocol::frame::RebootReq as Reboot;
+use osc_protocol::frame::{EnumReq, RebootReq as Reboot};
 use osc_protocol::wire::{Id, Inst, Opcode, ResultCode, UID_LEN};
 use osc_servo_abi::baud::BaudRate;
 use osc_servo_abi::table;
@@ -154,7 +154,7 @@ pub async fn discover<P: Pipe>(c: &mut Client<P>) -> Result<Vec<Found>, Error> {
 }
 
 async fn walk<P: Pipe>(c: &mut Client<P>) -> Result<Vec<Found>, Error> {
-    const FULL: u8 = (UID_LEN * 8) as u8;
+    const FULL: u8 = EnumReq::MAX_PREFIX_BITS;
     const FULL_DEPTH_RETRIES: usize = 3;
     let mut found: Vec<Found> = Vec::new();
     let mut stack = vec![(0u8, [0u8; UID_LEN])];

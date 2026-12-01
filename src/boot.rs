@@ -7,6 +7,7 @@ use std::fmt;
 use std::time::Duration;
 
 use osc_adapter_link::request::{Outcome, TbExpect};
+use osc_servo_abi::device;
 use tinyboot_protocol::crc::{CRC_INIT, crc16};
 use tinyboot_protocol::{COMPAT_UNSET, EraseData, InfoData, VerifyData};
 
@@ -578,8 +579,8 @@ const CRC_NS_PER_BYTE: u64 = 3_000;
 /// HCLK.
 const COPY_NS_PER_BYTE: u64 = 700;
 /// V006 page erase and program maxima.
-const ERASE_NS: u64 = 3_000_000;
-const PROGRAM_NS: u64 = 2_000_000;
+const ERASE_NS: u64 = device::PAGE_ERASE_MAX_US as u64 * 1_000;
+const PROGRAM_NS: u64 = device::PAGE_PROGRAM_MAX_US as u64 * 1_000;
 /// A boot META update is an erase and a program (tinyboot-ch32
 /// `BootMetaStore::write`); Erase pays it from idle or validating, Verify
 /// always, Reset to store a rate.

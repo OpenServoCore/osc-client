@@ -89,9 +89,9 @@ impl<P: Pipe> Client<P> {
         (self.info().max_request as usize).saturating_sub(rec::HEADER)
     }
 
-    /// Hold the wire dominant-low for `us`, any width. A pulse >= the
-    /// rescue floor (protocol sec 8.1, 300 us) on a powered fleet IS a
-    /// rescue declaration: every servo drops to the rescue baud.
+    /// Hold the wire dominant-low for `us`, any width. On a powered fleet a
+    /// pulse of 250 us or more can switch a servo to the rescue baud, and
+    /// one of 800 us or more switches every servo (protocol sec 8.1).
     pub async fn wire_pulse_low(&mut self, us: u16) -> Result<u32, Error> {
         let mut out = Vec::new();
         let tag = self.session.encode_wire_pulse(&mut out, us);

@@ -40,10 +40,12 @@ use osc_servo_abi::table::config::addr::pos_soft::POS_MAX_SOFT_COUNTS;
 use osc_servo_abi::table::config::addr::thermal::THERMAL_TAU_S;
 use osc_servo_abi::table::control::addr::lifecycle::GOAL_VELOCITY;
 use osc_servo_abi::table::control::addr::tel::{TEL_CHUNK0_ADDR, TEL_COUNT};
+use osc_servo_abi::table::identity::CapabilityFlags;
 use osc_servo_abi::table::telemetry::addr::estimates::{I_LIM_COUNTS, T_WINDING_CC, VBUS_COUNTS};
 use osc_servo_abi::table::telemetry::addr::estimates::{T_NTC_CC, THERM_FLAGS};
 use osc_servo_abi::table::telemetry::addr::tick::DUTY_TICKS as TICK;
-use osc_servo_core::estimator::thermal::{UNSET_CC, flag};
+use osc_servo_abi::table::telemetry::{FaultCode, FaultFlags};
+use osc_servo_core::estimator::thermal::{ThermFlags, UNSET_CC};
 
 /// Slot 0 of the profile region.
 const PROFILE_SLOT0: u16 = table::PROFILE_BASE_ADDR;
@@ -55,9 +57,10 @@ const _: () = assert!(VELOCITY_LIMIT_CPS == SPEED_CEILING_CPS + 2);
 /// physical stops are the travel.
 const DEFAULT_POS_MAX_SOFT_COUNTS: i32 = 0;
 
-/// Span word encoding: `[addr:10][count:6]`.
-const fn span_word(addr: u16, count: u16) -> u16 {
-    (addr << 6) | count
+fn span_word(addr: u16, count: u8) -> u16 {
+    table::profile::SpanWord::new(addr, count)
+        .expect("span within the word's bits")
+        .to_bits()
 }
 
 fn fleet(ids: &[u8]) -> Client<FakePipe> {
@@ -1254,7 +1257,7 @@ fn identity_decodes_the_config_front() {
     let mut c = fleet(&[5]);
     let fw = c.pipe_mut().sim_mut().servo_table_mut(0, |t| {
         t.identity.common.hardware_revision = 3;
-        t.identity.common.capability_flags = 0x8000_0001;
+        t.identity.common.capability_flags = CapabilityFlags::from_bits_retain(0x8000_0001);
         t.identity.common.firmware_version
     });
     let got = c.identity(Id::new(5)).expect("identity");
@@ -1273,7 +1276,7 @@ fn identity_decodes_the_config_front() {
 fn health_reads_the_telemetry_front_and_tracks_dirty() {
     let mut c = fleet(&[5]);
     c.pipe_mut().sim_mut().servo_table_mut(0, |t| {
-        t.telemetry.common.fault_flags = 0x04;
+        t.telemetry.common.fault_flags = FaultFlags::STALL;
         t.telemetry.common.trim_steps = -3;
         t.telemetry.common.crc_fail_count = 7;
         t.telemetry.common.framing_drop_count = 9;
@@ -1456,8 +1459,6 @@ fn a_servo_of_another_minor_gets_no_block_read() {
 /// The newest descriptor osc-servo-abi ships: the register names the
 /// stored-state helpers resolve.
 const DESCRIPTOR: &str = osc_servo_abi::descriptors::ALL[osc_servo_abi::descriptors::ALL.len() - 1];
-/// The kernel's latched config fault (`kernel/phases/loops/faults.rs` BIT_CONFIG).
-const BIT_CONFIG: u8 = 1 << 6;
 /// A never-saved servo: both images on their defaults.
 const FRESH: u8 = CONFIG_DEFAULTS | CALIB_DEFAULTS;
 /// Current, Velocity and Position: what a servo with Ke, the cap and the
@@ -1617,13 +1618,16 @@ fn virgin_servo_commit_sequence_reads_unsaved_until_save() {
     // the belt's refusal of an enable, as the fault ISR publishes it (the
     // fake adapter runs no kernel): the operator line is the refusal's
     c.pipe_mut().sim_mut().servo_table_mut(0, |t| {
-        t.telemetry.common.fault_flags = BIT_CONFIG;
-        t.telemetry.state.fault_code = fault::CONFIG;
+        t.telemetry.common.fault_flags = FaultFlags::CONFIG;
+        t.telemetry.state.fault_code = FaultCode::Config;
     });
     let s = c.store_state(id, &d).expect("store state");
     assert_eq!(fault::name(s.fault_code), Some("config"));
     assert_eq!(s.messages()[0], store_state::REFUSED);
-    assert_eq!(c.health(id).expect("health").fault_flags, BIT_CONFIG);
+    assert_eq!(
+        c.health(id).expect("health").fault_flags,
+        FaultFlags::CONFIG.bits()
+    );
 }
 
 // --- position table ---
@@ -2398,7 +2402,7 @@ fn fake_winding_without_a_thermal_block_reads_unset() {
     for id in [Id::new(1), Id::new(2)] {
         let (t, flags, i_lim, limit) = therm(&mut c, id);
         assert_eq!(t, UNSET_CC);
-        assert_eq!(flags, flag::UNSET);
+        assert_eq!(flags, ThermFlags::UNSET.bits());
         assert_eq!(i_lim, limit);
     }
 }
