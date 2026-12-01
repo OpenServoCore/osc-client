@@ -7,12 +7,13 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use futures_lite::future;
-use osc_host::engine::{Command, Outcome, TbExpect};
-use osc_host::link::record::{self as rec, ExchangeResult};
+use osc_adapter_link::record::{self as rec, ExchangeResult};
+use osc_adapter_link::request::{Command, Outcome, TbExpect};
 use osc_protocol::build;
-use osc_protocol::table;
-use osc_protocol::version::unpack_version;
-use osc_protocol::wire::{BaudRate, Id, Inst, Opcode, ResultCode};
+use osc_protocol::wire::{Id, Inst, Opcode, ResultCode};
+use osc_servo_abi::baud::BaudRate;
+use osc_servo_abi::table;
+use osc_servo_abi::version::unpack_version;
 
 use crate::error::{Error, LinkError, RejectReason};
 use crate::pipe::{Pipe, PipeError};
@@ -27,7 +28,7 @@ pub struct Status {
     /// `None` only for a reserved result-code pattern (kept visible rather
     /// than dropped -- a rogue-frame symptom).
     pub result: Option<ResultCode>,
-    /// Device-level alarm (protocol sec 5.3 layer 3): the node's fault
+    /// Device-level alarm (protocol sec 4.3 layer 3): the node's fault
     /// register is nonzero. Orthogonal to `result`.
     pub alert: bool,
     pub payload: Vec<u8>,
@@ -42,7 +43,7 @@ pub struct Reply {
     pub tick: u32,
     /// Ring bytes that anchored no clean status during the await.
     pub garble: u16,
-    /// Garble after the last clean frame (the sec 9.2 trailing-energy bit).
+    /// Garble after the last clean frame (the protocol sec 8.2 trailing-energy bit).
     pub trailing: bool,
     /// Whole adapter RX rings lost unread (the PC stopped draining USB);
     /// the garble and seq holes that follow are their wreckage.
@@ -147,7 +148,7 @@ pub struct Client<P: Pipe> {
 }
 
 /// Whether a servo of packed version `fw` has the protocol blocks where
-/// `osc_protocol::table` puts them (protocol sec 5.4): the same major and,
+/// `osc_servo_abi::table` puts them: the same major and,
 /// while the major is 0, the exact minor; past 0 a later minor only adds.
 pub fn layout_matches(fw: u16) -> bool {
     let (major, minor, _) = unpack_version(fw);
@@ -199,11 +200,10 @@ impl<P: Pipe> Client<P> {
 
     /// Send a unicast READ or WRITE once more when it draws no reply: a
     /// frame the servo dropped draws none, and the host's timeout and retry
-    /// close the loop (protocol sec 5.3). Off until a caller turns it on.
+    /// close the loop (protocol sec 4.3). Off until a caller turns it on.
     /// Only those two instructions go again: each leaves the table as one
     /// receipt does. MGMT, PING, the TEL carrier, group and broadcast
-    /// instructions never do, nor a write over `id` or `baud_rate_idx`
-    /// (protocol sec 8).
+    /// instructions never do, nor a write over `id` or `baud_rate_idx`.
     pub fn set_resend(&mut self, on: bool) {
         self.resend = on;
     }
@@ -298,7 +298,7 @@ impl<P: Pipe> Client<P> {
             .into_iter()
             .map(|(slot, frame)| match frame[..] {
                 [id, inst, ..] => {
-                    let inst = Inst(inst);
+                    let inst = Inst::from_byte(inst);
                     Ok(Status {
                         slot,
                         id,
@@ -368,7 +368,7 @@ impl<P: Pipe> Client<P> {
         })
     }
 
-    /// Quiet bus time (the sec 8 pacing primitive): wall time on hardware,
+    /// Quiet bus time (the pacing primitive): wall time on hardware,
     /// sim time on the fake adapter.
     pub async fn pause(&mut self, d: Duration) {
         self.pipe.pause(d).await;
@@ -416,7 +416,7 @@ impl<P: Pipe> Client<P> {
         self.versions.clear();
     }
 
-    /// Stand a protocol block call (protocol sec 5.4: status, counters,
+    /// Stand a protocol block call (status, counters,
     /// the bus settings) behind the servo's layout: the version noted this
     /// session, or one PING where there is none. A servo of another layout
     /// gets [`Error::Layout`] and nothing more is sent: its blocks lie
@@ -435,7 +435,7 @@ impl<P: Pipe> Client<P> {
 
     pub async fn read(&mut self, id: Id, addr: u16, count: u16) -> Result<Vec<u8>, Error> {
         let mut p = [0u8; 8];
-        let n = build::read(&mut p, addr, count).ok_or(Error::Servo(ResultCode::Range))?;
+        let n = build::read(&mut p, addr, count).map_err(|_| Error::Servo(ResultCode::Range))?;
         let inst = Inst::instruction(Opcode::Read, 0);
         let status = Self::sole_ok(self.exchange_again(id, inst, &p[..n]).await?)?;
         Ok(status.payload)
@@ -468,11 +468,11 @@ impl<P: Pipe> Client<P> {
         Ok(out)
     }
 
-    /// Single-target PROFILE read (sec 5.2): the payload names a slot the
+    /// Single-target PROFILE read (protocol sec 4.2): the payload names a slot the
     /// target pre-configured; the reply streams its gathered spans.
     pub async fn read_profile(&mut self, id: Id, slot: u8) -> Result<Vec<u8>, Error> {
         let mut p = [0u8; 1];
-        let n = build::read_profile(&mut p, slot).ok_or(Error::Servo(ResultCode::Range))?;
+        let n = build::read_profile(&mut p, slot).map_err(|_| Error::Servo(ResultCode::Range))?;
         let inst = Inst::instruction(Opcode::Read, Inst::FLAG_PROFILE);
         let status = Self::sole_ok(self.exchange_again(id, inst, &p[..n]).await?)?;
         Ok(status.payload)
@@ -495,11 +495,12 @@ impl<P: Pipe> Client<P> {
         flags: u8,
     ) -> Result<(), Error> {
         let mut p = vec![0u8; data.len() + 4];
-        let n = build::write(&mut p, addr, data).ok_or(Error::Servo(ResultCode::Limit))?;
+        let n = build::write(&mut p, addr, data).map_err(|_| Error::Servo(ResultCode::Limit))?;
         let inst = Inst::instruction(Opcode::Write, flags);
         // The servo moves its address or rate after the reply: a lost reply
         // may hide a move it made, and a resend can only garble it.
-        let moves = addr <= table::BAUD_RATE_IDX && addr as usize + data.len() > table::ID as usize;
+        let moves = addr <= table::addr::config::common::BAUD_RATE_IDX
+            && addr as usize + data.len() > table::addr::config::common::ID as usize;
         let reply = if moves {
             self.exchange(id, inst, &p[..n]).await?
         } else {
@@ -512,7 +513,7 @@ impl<P: Pipe> Client<P> {
     /// Fire-and-forget write: completes at wire-TX end, no status owed.
     pub async fn write_noreply(&mut self, id: Id, addr: u16, data: &[u8]) -> Result<(), Error> {
         let mut p = vec![0u8; data.len() + 4];
-        let n = build::write(&mut p, addr, data).ok_or(Error::Servo(ResultCode::Limit))?;
+        let n = build::write(&mut p, addr, data).map_err(|_| Error::Servo(ResultCode::Limit))?;
         let inst = Inst::instruction(Opcode::Write, Inst::FLAG_NOREPLY);
         self.exchange(id, inst, &p[..n]).await?;
         Ok(())
@@ -521,18 +522,18 @@ impl<P: Pipe> Client<P> {
     pub async fn gread(&mut self, ids: &[Id], addr: u16, count: u16) -> Result<Chain, Error> {
         let mut p = vec![0u8; ids.len() + 8];
         let n = build::gread_uniform(&mut p, addr, count, ids)
-            .ok_or(Error::Servo(ResultCode::Limit))?;
+            .map_err(|_| Error::Servo(ResultCode::Limit))?;
         let inst = Inst::instruction(Opcode::Gread, 0);
         let reply = self.exchange(Id::BROADCAST, inst, &p[..n]).await?;
         Ok(chain_digest(reply))
     }
 
-    /// Uniform profile-slot GREAD (sec 5.2): each target streams the span
+    /// Uniform profile-slot GREAD (protocol sec 4.2): each target streams the span
     /// list it pre-configured for `slot`.
     pub async fn gread_profile(&mut self, ids: &[Id], slot: u8) -> Result<Chain, Error> {
         let mut p = vec![0u8; ids.len() + 4];
         let n = build::gread_profile_uniform(&mut p, slot, ids)
-            .ok_or(Error::Servo(ResultCode::Limit))?;
+            .map_err(|_| Error::Servo(ResultCode::Limit))?;
         let inst = Inst::instruction(Opcode::Gread, Inst::FLAG_PROFILE);
         let reply = self.exchange(Id::BROADCAST, inst, &p[..n]).await?;
         Ok(chain_digest(reply))
@@ -567,12 +568,13 @@ impl<P: Pipe> Client<P> {
         flags: u8,
     ) -> Result<(), Error> {
         let mut p = vec![0u8; 4 + pairs.len() * (1 + count as usize)];
-        let mut b = build::GwriteUniform::new(&mut p, addr, count)
-            .ok_or(Error::Servo(ResultCode::Limit))?;
+        let mut b = build::GwriteUniformBuilder::new(&mut p, addr, count)
+            .map_err(|_| Error::Servo(ResultCode::Limit))?;
         for (id, data) in pairs {
-            b.push(*id, data).ok_or(Error::Servo(ResultCode::Limit))?;
+            b.push(*id, data)
+                .map_err(|_| Error::Servo(ResultCode::Limit))?;
         }
-        let n = b.finish().ok_or(Error::Servo(ResultCode::Limit))?;
+        let n = b.finish().map_err(|_| Error::Servo(ResultCode::Limit))?;
         let inst = Inst::instruction(Opcode::Gwrite, flags);
         self.exchange(Id::BROADCAST, inst, &p[..n]).await?;
         Ok(())

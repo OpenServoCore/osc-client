@@ -55,7 +55,7 @@ mod tests {
     use osc_client::common;
     use osc_client::fake::FakePipe;
     use osc_client::{Id, mgmt};
-    use osc_protocol::version::pack_version;
+    use osc_servo_abi::version::pack_version;
 
     use crate::types::{BootStatus, FakeFail, FakeServo, ImageCheck, Version};
 

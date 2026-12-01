@@ -17,14 +17,15 @@ webusb = ["dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys"]
 # The servo core comes along for the seeds and the parity pins.
 fake-adapter = ["dep:osc-integration", "dep:osc-servo-core"]
 # Raw-wire instrument surface (`wire`, the 0x6x records): osc-bench only.
-bench = ["osc-host/bench", "osc-integration?/bench"]
+bench = ["osc-integration?/bench"]
 
 [dependencies]
 futures-lite  = "2"
 futures-timer = "3"
 nusb          = { version = "0.1", optional = true }
-osc-host      = { git = "https://github.com/OpenServoCore/osc-host-ch32", branch = "main" }
-osc-protocol  = { git = "https://github.com/OpenServoCore/osc-protocol", branch = "main", features = ["software-crc"] }
+osc-adapter-link = { git = "https://github.com/OpenServoCore/osc-host-ch32", branch = "main" }
+osc-protocol  = { git = "https://github.com/OpenServoCore/osc-protocol", branch = "main" }
+osc-servo-abi = { git = "https://github.com/OpenServoCore/osc-servo-abi", branch = "main" }
 osc-integration = { git = "https://github.com/OpenServoCore/osc-integration", branch = "main", optional = true }
 osc-servo-core  = { git = "https://github.com/OpenServoCore/osc-servo-core", branch = "main", optional = true }
 serde         = { version = "1", features = ["derive"] }
@@ -32,6 +33,8 @@ serde_json    = "1"
 tinyboot-protocol = "0.5.1"
 
 [dev-dependencies]
+# The fake adapter's own sizes, which its INFO reports.
+osc-host       = { git = "https://github.com/OpenServoCore/osc-host-ch32", branch = "main" }
 osc-servo-core = { git = "https://github.com/OpenServoCore/osc-servo-core", branch = "main" }
 
 # The guard timer has no thread to fall back on in a browser.

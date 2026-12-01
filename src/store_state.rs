@@ -1,5 +1,5 @@
 //! Stored state and refused modes, the host half of the servo's
-//! `status_flags` store bits and its `refused_modes` (protocol sec 5.7):
+//! `status_flags` store bits and its `refused_modes`:
 //! which persisted images boot did not load, whether the table in RAM
 //! changed since SAVE, and which modes the kernel's belt refuses on the
 //! constants it holds. The store bits are information and refuse nothing;
@@ -7,15 +7,15 @@
 //! asked for. Bits and codes mirror the servo core (pinned against it by
 //! the fake-adapter test); the texts are what an operator sees.
 
-use osc_protocol::table;
 use osc_protocol::wire::Id;
+use osc_servo_abi::table;
 
 use crate::client::Client;
 use crate::descriptor::Descriptor;
 use crate::error::{Error, LinkError};
 use crate::pipe::Pipe;
 
-pub use osc_protocol::table::{
+pub use osc_servo_abi::table::telemetry::{
     STATUS_FLAG_CALIB_DEFAULTS as CALIB_DEFAULTS, STATUS_FLAG_CONFIG_DEFAULTS as CONFIG_DEFAULTS,
     STATUS_FLAG_UNSAVED as UNSAVED, STATUS_SAVE_CLEARS as SAVE_CLEARS,
 };
@@ -31,8 +31,7 @@ pub mod fault {
     /// An enable refused by the kernel's belt: Ke, the current cap or the
     /// speed ceiling unset.
     pub const CONFIG: u8 = 7;
-    /// The bus fell silent under torque for `bus_deadman_ticks`
-    /// (protocol sec 5.8).
+    /// The bus fell silent under torque for `bus_deadman_ticks`.
     pub const DEADMAN: u8 = 9;
 
     pub fn name(code: u8) -> Option<&'static str> {
@@ -152,7 +151,7 @@ pub async fn read<P: Pipe>(c: &mut Client<P>, id: Id, d: &Descriptor) -> Result<
     c.check_layout(id).await?;
     let refused = field(d, "refused_modes")?;
     let code = field(d, "fault_code")?;
-    let lo = table::STATUS_FLAGS;
+    let lo = table::addr::telemetry::common::STATUS_FLAGS;
     let hi = refused.end().max(code.end());
     let b = c.read_span(id, lo, hi).await?;
     let at = |addr: u16| {
@@ -162,7 +161,7 @@ pub async fn read<P: Pipe>(c: &mut Client<P>, id: Id, d: &Descriptor) -> Result<
     };
     let refused = at(refused.addr)?;
     Ok(StoreState {
-        status: at(table::STATUS_FLAGS)?,
+        status: at(table::addr::telemetry::common::STATUS_FLAGS)?,
         refused,
         fault_code: at(code.addr)?,
         refused_modes: mode_names(refused, d),
@@ -228,9 +227,9 @@ mod tests {
     #[cfg(feature = "fake-adapter")]
     #[test]
     fn bits_and_codes_are_the_servo_cores() {
+        use osc_servo_abi::table::control::Mode;
         use osc_servo_core::kernel::belt;
         use osc_servo_core::kernel::phases::loops::faults as fwf;
-        use osc_servo_core::regions::control::Mode;
         assert_eq!(
             belt::KE_UNSET,
             1 << Mode::Velocity as u8 | 1 << Mode::Position as u8

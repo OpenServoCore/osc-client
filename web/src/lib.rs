@@ -27,6 +27,7 @@ mod types;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod uid;
 
+use osc_servo_abi::tel::RowCheck;
 use tsify::{Ts, Tsify};
 use wasm_bindgen::prelude::*;
 
@@ -48,7 +49,7 @@ pub fn pid() -> u16 {
     osc_client::pipe::PID
 }
 
-/// Split a packed `firmware_version` (protocol sec 5.4) into
+/// Split a packed `firmware_version` into
 /// `[major, minor, patch]`.
 #[wasm_bindgen(js_name = unpackVersion)]
 pub fn unpack_version(fw: u16) -> Result<Ts<Version>, JsError> {
@@ -56,7 +57,7 @@ pub fn unpack_version(fw: u16) -> Result<Ts<Version>, JsError> {
 }
 
 fn version(fw: u16) -> Version {
-    let (major, minor, patch) = osc_protocol::version::unpack_version(fw);
+    let (major, minor, patch) = osc_servo_abi::version::unpack_version(fw);
     Version(major, minor, patch)
 }
 
@@ -82,16 +83,16 @@ pub fn pos_lut_state_name(state: u8) -> Option<String> {
     osc_client::pos_lut::state::name(state).map(String::from)
 }
 
-/// The protocol default response deadline (protocol sec 7), us.
+/// The default response deadline, us.
 #[wasm_bindgen(js_name = defaultResponseDeadlineUs)]
 pub fn default_response_deadline_us() -> u16 {
-    osc_protocol::wire::DEFAULT_RESPONSE_DEADLINE_US
+    osc_servo_abi::table::config::DEFAULT_RESPONSE_DEADLINE_US
 }
 
-/// The longest TEL row, bytes (protocol sec 5.6).
+/// The longest TEL row, bytes.
 #[wasm_bindgen(js_name = telRowBytesMax)]
 pub fn tel_row_bytes_max() -> u32 {
-    osc_protocol::tel::ROW_BYTES_MAX as u32
+    osc_servo_abi::tel::ROW_BYTES_MAX as u32
 }
 
 /// The chunks a TEL row copies at most.
@@ -103,7 +104,7 @@ pub fn tel_chunks_max() -> u32 {
 /// The one rate a TEL burst streams at.
 #[wasm_bindgen(js_name = telBaud)]
 pub fn tel_baud() -> Result<Ts<BaudRate>, JsError> {
-    Ok(BaudRate::from(osc_protocol::tel::BAUD).into_ts()?)
+    Ok(BaudRate::from(osc_servo_abi::tel::BAUD).into_ts()?)
 }
 
 /// Whether `chunks` make a row a burst arms with: even, inside the table,
@@ -152,14 +153,14 @@ fn columns(d: &Descriptor, c: osc_protocol::tel::Chunks) -> Vec<TelColumn> {
 }
 
 /// One TEL stream frame payload split into head and rows (protocol sec
-/// 5.6); undefined when it cannot be a frame of `rowBytes` rows.
+/// 4.4); undefined when it cannot be a frame of `rowBytes` rows.
 #[wasm_bindgen(js_name = telStreamFrame)]
 pub fn tel_stream_frame(
     #[wasm_bindgen(js_name = rowBytes)] row_bytes: u32,
     payload: &[u8],
 ) -> Result<Option<Ts<TelStreamFrame>>, JsError> {
     Ok(
-        osc_protocol::tel::StreamFrame::parse(row_bytes as usize, payload)
+        osc_protocol::tel::StreamFrame::parse(payload, row_bytes as usize)
             .map(|f| TelStreamFrame::from(f).into_ts())
             .transpose()?,
     )
@@ -173,17 +174,17 @@ mod tests {
     fn tel_stream_frames_split_head_and_rows() {
         use osc_protocol::tel::StreamFrame;
         let p = [3, 1, 0x10, 0x00, 0x00, 0x01, 0x01, 0x01];
-        let f = TelStreamFrame::from(StreamFrame::parse(2, &p).unwrap());
+        let f = TelStreamFrame::from(StreamFrame::parse(&p, 2).unwrap());
         assert_eq!((f.seq, f.last, f.tick), (3, true, 16));
         assert_eq!(f.rows.as_slice(), [0x00, 0x01, 0x01, 0x01]);
-        assert!(StreamFrame::parse(4, &p[..6]).is_none());
+        assert!(StreamFrame::parse(&p[..6], 4).is_none());
     }
 
     /// A row's columns: the fields wholly inside a chunk, at their row
     /// offsets, signed where the descriptor says.
     #[test]
     fn tel_columns_follow_the_chunks() {
-        let d = Descriptor::parse(include_str!("../../../descriptors/osc-servo/0.2.json")).unwrap();
+        let d = Descriptor::parse(osc_servo_abi::descriptors::ALL.last().unwrap()).unwrap();
         let tick = d.field("duty_ticks").unwrap().addr;
         let vbus = d.field("vbus_counts").unwrap().addr;
         let chunks = [
@@ -240,7 +241,7 @@ mod tests {
 
     #[test]
     fn unpack_version_passes_through() {
-        let fw = osc_protocol::version::pack_version(1, 2, 3);
+        let fw = osc_servo_abi::version::pack_version(1, 2, 3);
         assert_eq!(version(fw), Version(1, 2, 3));
         assert_eq!(version(0xFFFF), Version(31, 31, 63));
     }

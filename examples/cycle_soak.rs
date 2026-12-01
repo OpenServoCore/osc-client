@@ -10,12 +10,12 @@ use osc_client::blocking::Client;
 use osc_client::cyclic::{Cycle, Group, Telemetry};
 use osc_client::nusb::NusbPipe;
 use osc_client::{Id, ResultCode};
-use osc_protocol::table;
-use osc_servo_core::regions::control::addr::lifecycle::GOAL_POSITION;
+use osc_servo_abi::table;
+use osc_servo_abi::table::control::addr::lifecycle::GOAL_POSITION;
 
-const PROFILE_SLOT0: u16 = table::PROFILE_START;
+const PROFILE_SLOT0: u16 = table::PROFILE_BASE_ADDR;
 
-/// Span word encoding, protocol sec 5.2: `[addr:10][count:6]`.
+/// Span word encoding: `[addr:10][count:6]`.
 const fn span_word(addr: u16, count: u16) -> u16 {
     (addr << 6) | count
 }
@@ -43,7 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "profile" => {
             let words = [
                 span_word(GOAL_POSITION, 4),
-                span_word(table::FAULT_FLAGS, 2),
+                span_word(table::addr::telemetry::common::FAULT_FLAGS, 2),
             ];
             let mut spans = Vec::new();
             for w in words {

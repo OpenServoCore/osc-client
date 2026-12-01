@@ -26,28 +26,27 @@ use osc_client::{
     StreamReply, TbExpect,
 };
 use osc_integration::sim::{Source, expect_tel_payload, status};
-use osc_protocol::models::MODEL_OSC_SERVO;
-use osc_protocol::table;
 use osc_protocol::tel::{Chunk, Chunks};
-use osc_protocol::wire::{DEFAULT_RESPONSE_DEADLINE_US, UID_LEN};
+use osc_protocol::wire::UID_LEN;
+use osc_servo_abi::models::MODEL_OSC_SERVO;
+use osc_servo_abi::table;
+use osc_servo_abi::table::calib::addr::current_sense::SHUNT_R_MOHM;
+use osc_servo_abi::table::calib::addr::kinematics::{ANGLE_MAX_CDEG, GEAR_RATIO_CENTI};
+use osc_servo_abi::table::calib::addr::pot::RAW_MAX;
+use osc_servo_abi::table::config::DEFAULT_RESPONSE_DEADLINE_US;
+use osc_servo_abi::table::config::addr::limits::CURRENT_LIMIT_COUNTS;
+use osc_servo_abi::table::config::addr::loop_position::{SPEED_CEILING_CPS, VELOCITY_LIMIT_CPS};
+use osc_servo_abi::table::config::addr::pos_soft::POS_MAX_SOFT_COUNTS;
+use osc_servo_abi::table::config::addr::thermal::THERMAL_TAU_S;
+use osc_servo_abi::table::control::addr::lifecycle::GOAL_VELOCITY;
+use osc_servo_abi::table::control::addr::tel::{TEL_CHUNK0_ADDR, TEL_COUNT};
+use osc_servo_abi::table::telemetry::addr::estimates::{I_LIM_COUNTS, T_WINDING_CC, VBUS_COUNTS};
+use osc_servo_abi::table::telemetry::addr::estimates::{T_NTC_CC, THERM_FLAGS};
+use osc_servo_abi::table::telemetry::addr::tick::DUTY_TICKS as TICK;
 use osc_servo_core::estimator::thermal::{UNSET_CC, flag};
-use osc_servo_core::regions::calib::addr::current_sense::SHUNT_R_MOHM;
-use osc_servo_core::regions::calib::addr::kinematics::{ANGLE_MAX_CDEG, GEAR_RATIO_CENTI};
-use osc_servo_core::regions::calib::addr::pot::RAW_MAX;
-use osc_servo_core::regions::config::addr::limits::CURRENT_LIMIT_COUNTS;
-use osc_servo_core::regions::config::addr::loop_position::{SPEED_CEILING_CPS, VELOCITY_LIMIT_CPS};
-use osc_servo_core::regions::config::addr::pos_soft::POS_MAX_SOFT_COUNTS;
-use osc_servo_core::regions::config::addr::thermal::THERMAL_TAU_S;
-use osc_servo_core::regions::control::addr::lifecycle::GOAL_VELOCITY;
-use osc_servo_core::regions::control::addr::tel::{TEL_CHUNK0_ADDR, TEL_COUNT};
-use osc_servo_core::regions::telemetry::addr::estimates::{
-    I_LIM_COUNTS, T_WINDING_CC, VBUS_COUNTS,
-};
-use osc_servo_core::regions::telemetry::addr::estimates::{T_NTC_CC, THERM_FLAGS};
-use osc_servo_core::regions::telemetry::addr::tick::DUTY_TICKS as TICK;
 
-/// Slot 0 of the profile region (protocol sec 5.2 pin).
-const PROFILE_SLOT0: u16 = table::PROFILE_START;
+/// Slot 0 of the profile region.
+const PROFILE_SLOT0: u16 = table::PROFILE_BASE_ADDR;
 /// The move speed the factory state comes back with: 0, the ceiling.
 const FACTORY_VELOCITY_LIMIT_CPS: u16 = 0;
 // One write lands the ceiling and the move speed behind it.
@@ -56,7 +55,7 @@ const _: () = assert!(VELOCITY_LIMIT_CPS == SPEED_CEILING_CPS + 2);
 /// physical stops are the travel.
 const DEFAULT_POS_MAX_SOFT_COUNTS: i32 = 0;
 
-/// Span word encoding, protocol sec 5.2: `[addr:10][count:6]`.
+/// Span word encoding: `[addr:10][count:6]`.
 const fn span_word(addr: u16, count: u16) -> u16 {
     (addr << 6) | count
 }
@@ -77,7 +76,8 @@ fn read_i32(c: &mut Client<FakePipe>, id: Id, addr: u16) -> i32 {
 
 #[test]
 fn connect_reports_link_info() {
-    use osc_host::link::record as rec;
+    use osc_adapter_link::record as rec;
+    use osc_host::link::{MAX_REQUEST, MAX_RESPONSE};
     let c = fleet(&[1]);
     let info = c.info();
     assert!(info.ticks_per_us > 0);
@@ -91,8 +91,8 @@ fn connect_reports_link_info() {
         info.features,
         rec::FEATURE_RAILS | rec::FEATURE_ADAPTER_IAP | rec::FEATURE_TINYBOOT | instrument
     );
-    assert_eq!(info.max_request as usize, rec::MAX_REQUEST);
-    assert_eq!(info.max_response as usize, rec::MAX_RESPONSE);
+    assert_eq!(info.max_request as usize, MAX_REQUEST);
+    assert_eq!(info.max_response as usize, MAX_RESPONSE);
     assert_eq!(
         info.max_tb_payload as usize,
         osc_host::engine::MAX_TB_PAYLOAD
@@ -281,10 +281,10 @@ fn a_command_or_a_move_is_never_sent_again() {
         ("factory", |c, id, _| c.factory(id)),
         ("ping", |c, id, _| c.ping(id).map(|_| ())),
         ("baud_rate_idx", |c, id, idx| {
-            c.write(id, table::BAUD_RATE_IDX, &[idx])
+            c.write(id, table::addr::config::common::BAUD_RATE_IDX, &[idx])
         }),
         ("id and baud_rate_idx", |c, id, idx| {
-            c.write(id, table::ID, &[id.as_byte(), idx])
+            c.write(id, table::addr::config::common::ID, &[id.as_byte(), idx])
         }),
         ("the TEL carrier", |c, id, _| {
             let mut p = [0u8; 8];
@@ -345,7 +345,7 @@ fn rescue_reunites_at_the_rescue_rate() {
 fn cal_trains_complete_and_stay_wire_invisible() {
     let mut c = fleet(&[5]);
     c.cal(2, 400, 4).expect("cal");
-    // sec 9.3: the train is invisible to the link counters.
+    // protocol sec 8.3: the train is invisible to the link counters.
     let diag = c.pipe_mut().sim_mut().servo_diag(0);
     assert_eq!(diag.crc_fail_count, 0);
     assert_eq!(diag.framing_drop_count, 0);
@@ -431,7 +431,7 @@ fn assign_moves_the_matcher_to_its_new_id() {
     }
 }
 
-/// protocol sec 9.4/9.5 end to end: every simulated servo carries its own
+/// protocol sec 8.4/8.5 end to end: every simulated servo carries its own
 /// store, so SAVE is durable across the reboot that follows and FACTORY
 /// really wipes - the GUI rescans straight after, so the wiped servo has to
 /// answer on its board id.
@@ -569,7 +569,7 @@ const TB_WINDOW: Duration = Duration::from_millis(5);
 
 #[test]
 fn set_bus_moves_the_bus_to_tinyboot_and_back() {
-    use osc_host::link::record as rec;
+    use osc_adapter_link::record as rec;
     let mut c = fleet(&[1]);
     c.set_bus(BusMode::Tinyboot, 115_200).expect("to tinyboot");
     assert_eq!((c.info().mode, c.info().bps), (rec::MODE_TINYBOOT, 115_200));
@@ -1240,7 +1240,7 @@ fn update_reports_a_chosen_id_nobody_has() {
 
 #[test]
 fn reconnect_returns_the_bus_to_osc() {
-    use osc_host::link::record as rec;
+    use osc_adapter_link::record as rec;
     let mut c = fleet(&[1]);
     c.set_bus(BusMode::Tinyboot, 115_200).expect("to tinyboot");
     let mut pipe = c.into_pipe();
@@ -1293,7 +1293,7 @@ fn health_reads_the_telemetry_front_and_tracks_dirty() {
     );
     c.write(
         Id::new(5),
-        table::RESPONSE_DEADLINE_US,
+        table::addr::config::common::RESPONSE_DEADLINE_US,
         &60u16.to_le_bytes(),
     )
     .expect("config write");
@@ -1335,7 +1335,11 @@ fn deadline_sync_writes_a_differing_servo_once() {
         "one READ, one WRITE"
     );
     assert_eq!(
-        read_u16(&mut c, Id::new(5), table::RESPONSE_DEADLINE_US),
+        read_u16(
+            &mut c,
+            Id::new(5),
+            table::addr::config::common::RESPONSE_DEADLINE_US
+        ),
         DEFAULT_RESPONSE_DEADLINE_US
     );
     assert!(c.health(Id::new(5)).expect("health").unsaved);
@@ -1383,7 +1387,7 @@ fn deadline_sync_sets_the_engine_mirror_with_no_servo_listed() {
 /// identity reads only, and every servo still answers at the old rate.
 #[test]
 fn a_servo_of_another_minor_gets_no_block_read() {
-    use osc_protocol::version::pack_version;
+    use osc_servo_abi::version::pack_version;
     let (new, old) = (Id::new(6), Id::new(5));
     let mut c = fleet(&[5, 6]);
     let fw = pack_version(0, 1, 2);
@@ -1422,7 +1426,7 @@ fn a_servo_of_another_minor_gets_no_block_read() {
                 b.get(i..i + 2)
                     .map_or(0, |w| u16::from_le_bytes([w[0], w[1]]))
             };
-            (b[1], Inst(b[3]).opcode(), u16_at(4), u16_at(6))
+            (b[1], Inst::from_byte(b[3]).opcode(), u16_at(4), u16_at(6))
         })
         .collect();
     let pings = |id: Id| {
@@ -1435,7 +1439,7 @@ fn a_servo_of_another_minor_gets_no_block_read() {
         match op {
             Some(Opcode::Ping) => {}
             Some(Opcode::Read) => assert!(
-                addr + count <= table::IDENTITY_END,
+                addr + count <= table::IDENTITY_BASE_ADDR + table::IDENTITY_REGION_SIZE,
                 "id {id} read {addr:#05x}+{count}"
             ),
             other => panic!("id {id} was sent {other:?}"),
@@ -1449,9 +1453,9 @@ fn a_servo_of_another_minor_gets_no_block_read() {
 
 // --- stored state, refused modes and the unsaved bit ---
 
-/// The checked-in descriptor: the register names the stored-state helpers
-/// resolve.
-const DESCRIPTOR: &str = include_str!("../../descriptors/osc-servo/0.2.json");
+/// The newest descriptor osc-servo-abi ships: the register names the
+/// stored-state helpers resolve.
+const DESCRIPTOR: &str = osc_servo_abi::descriptors::ALL[osc_servo_abi::descriptors::ALL.len() - 1];
 /// The kernel's latched config fault (`kernel/phases/loops/faults.rs` BIT_CONFIG).
 const BIT_CONFIG: u8 = 1 << 6;
 /// A never-saved servo: both images on their defaults.
@@ -1880,7 +1884,7 @@ fn cycle_profile_telemetry_streams_the_slot() {
     // registers one slot byte fetches per step.
     let words = [
         span_word(GOAL_VELOCITY, 4),
-        span_word(table::FAULT_FLAGS, 2),
+        span_word(table::addr::telemetry::common::FAULT_FLAGS, 2),
     ];
     let mut spans = Vec::new();
     for w in words {
@@ -1964,7 +1968,7 @@ mod wire {
     #[test]
     fn wire_burst_fills_one_link_record_and_refuses_more() {
         let mut c = fleet(&[5]);
-        assert_eq!(osc_host::link::record::WIRE_BURST_STREAM_MAX, 507);
+        assert_eq!(osc_host::link::WIRE_BURST_STREAM_MAX, 507);
         let full = vec![0xAAu8; 168];
         c.wire_burst(&[&full, &full, &full]).expect("507 B train");
         let over = vec![0xAAu8; 126];
@@ -2011,7 +2015,7 @@ mod wire {
             // Frame it as wire bytes: the raw verb takes the whole frame.
             let mut f = vec![0xFE, (n + 3) as u8, 0x70];
             f.extend_from_slice(&p[..n]);
-            let crc = osc_protocol::crc::osc_crc(&f);
+            let crc = osc_protocol::crc::checksum(&f);
             f.extend_from_slice(&crc.to_le_bytes());
             f
         };
@@ -2165,7 +2169,7 @@ fn reopen_mid_burst_cancels_it_and_the_next_frame_waits_for_quiet() {
     };
     assert_eq!((seq, kind), (ping.seq, ping.kind));
     assert_eq!(
-        osc_host::link::record::ExchangeResult::parse(&result).map(|x| x.outcome),
+        osc_adapter_link::record::ExchangeResult::parse(&result).map(|x| x.outcome),
         Some(Outcome::Complete)
     );
     assert_eq!(s.next_record(), Ok(None), "no burst frame leaked");

@@ -3,10 +3,11 @@
 //! with no hardware; time is sim time, so every engine window resolves
 //! instantly and deterministically.
 
-use osc_host::link::record::OSC_EXCHANGE;
+use osc_adapter_link::record::OSC_EXCHANGE;
 use osc_integration::sim::{RamStore, Sim, WireFrame};
-use osc_protocol::wire::{BaudRate, Id, UID_LEN};
-use osc_servo_core::ControlTable;
+use osc_protocol::wire::{Id, UID_LEN};
+use osc_servo_abi::baud::BaudRate;
+use osc_servo_abi::table::ControlTable;
 use osc_servo_core::estimator::thermal::{self, NtcCfg, UNSET_CC, flag};
 use osc_servo_core::kernel::belt;
 use osc_servo_core::kernel::phases::loops::limits::{
@@ -17,8 +18,7 @@ use crate::pipe::{Pipe, PipeError};
 
 pub use osc_integration::plant::duty_counts;
 pub use osc_integration::sim::{TelSample, tel_sample};
-pub use osc_servo_core::TelemetryTick;
-pub use osc_servo_core::regions::telemetry::tick_flag;
+pub use osc_servo_abi::table::telemetry::{TelemetryTick, tick_flag};
 
 /// The dev board's own facts, one real SG90's calibration dumped off it and
 /// a bench MG90's identified motor: what a simulated servo needs to read
@@ -48,11 +48,13 @@ pub mod seed {
     pub const DRIVE_POLARITY: bool = true;
     // The cap and the ceiling a calibration writes: while either reads 0
     // every closed mode is refused.
-    pub const CURRENT_LIMIT_COUNTS: u16 = osc_servo_core::regions::config::current_counts(
+    pub const CURRENT_LIMIT_COUNTS: u16 = osc_servo_abi::units::current_counts(
         500,
-        SENSE.shunt_r_mohm,
-        SENSE.shunt_gain_milli,
-        SENSE.vdd_mv,
+        &osc_servo_abi::units::ShuntChain {
+            shunt_r_mohm: SENSE.shunt_r_mohm,
+            gain_milli: SENSE.shunt_gain_milli,
+            vdd_mv: SENSE.vdd_mv,
+        },
     );
     pub const SPEED_CEILING_CPS: u16 = 1500;
     // The identified motor (an `osc-ident` fit on a 2S rail): nonzero Ke is
@@ -184,7 +186,7 @@ impl FakePipe {
             // One store per servo, leaked: the sim wants `&'static`, and a
             // fake fleet lives as long as the client that owns it, so the
             // leak is bounded by the roster. Without a store the servo
-            // answers SAVE and FACTORY `hardware` (protocol sec 9.4).
+            // answers SAVE and FACTORY `hardware` (protocol sec 8.4).
             sim.add_servo_with_store(id, RamStore::leak());
         }
         // SAVE/FACTORY only mean anything with the reboot behind them: the
@@ -203,7 +205,7 @@ impl FakePipe {
     /// The next `n` unicast exchanges, this send's first, are lost on the
     /// wire: each goes out addressed to an id the roster this pipe was made
     /// with does not hold, so no servo acts on it and the engine times out,
-    /// as it does on a frame a servo dropped (protocol sec 5.3).
+    /// as it does on a frame a servo dropped (protocol sec 4.3).
     pub fn lose_next(&mut self, n: u32) {
         self.lose = n;
     }
@@ -227,7 +229,7 @@ impl FakePipe {
     /// written and SAVEd, then the board data goes in. So the app
     /// reads real units from the first scan with both images loaded, a
     /// reboot keeps them, and FACTORY wipes them back to board defaults -
-    /// exactly what the hardware does (protocol sec 9.4/9.5).
+    /// exactly what the hardware does (protocol sec 8.4/8.5).
     pub fn seed_calibrated(&mut self, i: usize) {
         self.seed_calibrated_with(i, Therm::On);
     }

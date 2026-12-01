@@ -19,7 +19,7 @@
 //! quiet stretch stays exact as long as some EMPTY drain lands within a
 //! wrap of it - empty drains lift the anchor along `now`.
 
-use osc_host::link::record as rec;
+use osc_adapter_link::record as rec;
 
 use crate::client::Client;
 use crate::error::{Error, LinkError, RejectReason};
@@ -63,7 +63,7 @@ impl<P: Pipe> Client<P> {
 
     /// Break-framed frames back-to-back at bus pace (inter-frame gap under
     /// a character time). Frames must each be 1..=255 bytes and the train
-    /// must fit [`rec::WIRE_BURST_STREAM_MAX`]: the length-prefix format
+    /// must fit [`Client::wire_burst_stream_max`]: the length-prefix format
     /// cannot carry more and an over-long request is a framing breach, so
     /// that much is checked here; everything else the adapter validates.
     pub async fn wire_burst(&mut self, frames: &[&[u8]]) -> Result<u32, Error> {
@@ -75,7 +75,7 @@ impl<P: Pipe> Client<P> {
             stream.push(f.len() as u8);
             stream.extend_from_slice(f);
         }
-        if stream.len() > rec::WIRE_BURST_STREAM_MAX {
+        if stream.len() > self.wire_burst_stream_max() {
             return Err(Error::Link(LinkError::Rejected(RejectReason::Malformed)));
         }
         let mut out = Vec::new();
@@ -83,8 +83,14 @@ impl<P: Pipe> Client<P> {
         self.await_release(&out, tag).await
     }
 
+    /// The longest WIRE_BURST frame train this adapter takes: its largest
+    /// request (INFO `max_request`) less the record header (link sec 9).
+    pub fn wire_burst_stream_max(&self) -> usize {
+        (self.info().max_request as usize).saturating_sub(rec::HEADER)
+    }
+
     /// Hold the wire dominant-low for `us`, any width. A pulse >= the
-    /// rescue floor (protocol sec 9.1, 300 us) on a powered fleet IS a
+    /// rescue floor (protocol sec 8.1, 300 us) on a powered fleet IS a
     /// rescue declaration: every servo drops to the rescue baud.
     pub async fn wire_pulse_low(&mut self, us: u16) -> Result<u32, Error> {
         let mut out = Vec::new();
@@ -95,7 +101,7 @@ impl<P: Pipe> Client<P> {
     /// `announce` as a break-framed frame, then `breaks` bare law breaks
     /// spaced `gap_us` apart on the adapter's crystal grid. The gap is
     /// deliberately decoupled from the announce payload: a lying CAL
-    /// announce injects a known clock-offset reading (protocol sec 9.3
+    /// announce injects a known clock-offset reading (protocol sec 8.3
     /// trains through the engine always pace what they announce).
     pub async fn wire_train(
         &mut self,

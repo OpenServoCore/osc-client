@@ -17,9 +17,9 @@
 use osc_client::blocking::Client;
 use osc_client::nusb::NusbPipe;
 use osc_client::{Error, Id};
-use osc_protocol::table;
-use osc_protocol::wire::BaudRate;
-use osc_servo_core::regions::control::addr::lifecycle::GOAL_POSITION;
+use osc_servo_abi::baud::BaudRate;
+use osc_servo_abi::table;
+use osc_servo_abi::table::control::addr::lifecycle::GOAL_POSITION;
 
 fn ids(args: &[String]) -> Result<Vec<Id>, Box<dyn std::error::Error>> {
     let out: Result<Vec<u8>, _> = args.iter().map(|a| a.parse::<u8>()).collect();
@@ -91,7 +91,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "deadline" => {
             let id = Id::new(rest.first().ok_or("deadline <id> <us>")?.parse()?);
             let us: u16 = rest.get(1).ok_or("deadline <id> <us>")?.parse()?;
-            c.write(id, table::RESPONSE_DEADLINE_US, &us.to_le_bytes())?;
+            c.write(
+                id,
+                table::addr::config::common::RESPONSE_DEADLINE_US,
+                &us.to_le_bytes(),
+            )?;
             println!("id {}: response_deadline_us = {us}", id.as_byte());
         }
         "clear" => {

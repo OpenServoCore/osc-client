@@ -18,6 +18,7 @@ fake = ["osc-client/fake-adapter"]
 osc-client           = { path = "..", default-features = false, features = ["webusb"] }
 osc-ident-inputs     = { git = "https://github.com/OpenServoCore/osc-ident", branch = "main", features = ["tsify"] }
 osc-protocol         = { git = "https://github.com/OpenServoCore/osc-protocol", branch = "main" }
+osc-servo-abi        = { git = "https://github.com/OpenServoCore/osc-servo-abi", branch = "main" }
 serde                = { version = "1", features = ["derive"] }
 serde_bytes          = "0.11"
 serde-wasm-bindgen   = "0.6"

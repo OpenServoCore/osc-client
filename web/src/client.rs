@@ -21,6 +21,7 @@ use osc_client::{
     Client, Error, Id, Inst, Opcode, Outcome, ResultCode, common, mgmt, pos_lut, store_state,
 };
 use osc_protocol::build;
+use osc_servo_abi::tel::RowCheck;
 use tsify::{Ts, Tsify};
 use wasm_bindgen::prelude::*;
 
@@ -420,7 +421,7 @@ impl OscClient {
         Ok(())
     }
 
-    /// One TEL burst (protocol sec 5.6): a stream-tagged write of the
+    /// One TEL burst (protocol sec 4.4): a stream-tagged write of the
     /// chunks and `tel_count`, one span, arms the burst and collects it
     /// within `window_us`. The registers' addresses come from `d`. The bus
     /// must run at `telBaud()`: below it the servo acks and never streams.
@@ -571,7 +572,7 @@ async fn burst<P: Pipe>(
     window: Duration,
 ) -> Result<TelBurst, JsError> {
     let mut p = vec![0u8; arm.1.len() + 4];
-    let n = build::write(&mut p, arm.0, arm.1).ok_or(Error::Servo(ResultCode::Limit))?;
+    let n = build::write(&mut p, arm.0, arm.1).map_err(|_| Error::Servo(ResultCode::Limit))?;
     let inst = Inst::instruction(Opcode::Write, 0);
     // The pipe guard must outlast the whole burst (see exchange_stream),
     // and the caller's own guard has to survive the detour.

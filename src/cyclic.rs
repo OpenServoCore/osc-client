@@ -1,4 +1,4 @@
-//! The protocol sec 7 hot loop as a mechanism: configure a [`Cycle`] once,
+//! The hot loop as a mechanism: configure a [`Cycle`] once,
 //! then [`Cycle::step`] forever -- GWRITE(HOLD) per group, one COMMIT so the
 //! fleet applies in the same instant, then the telemetry GREAD. The chain is
 //! the implicit ack: a rejected write surfaces as ALERT on that servo's
@@ -19,7 +19,7 @@ pub struct Group {
 }
 
 /// The read half of a step: a raw span, or a pre-configured profile slot
-/// (sec 5.2) when the interesting registers don't sit contiguously.
+/// (protocol sec 4.2) when the interesting registers don't sit contiguously.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Telemetry {
     Span { ids: Vec<Id>, addr: u16, count: u16 },

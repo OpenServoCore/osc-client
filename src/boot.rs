@@ -6,7 +6,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use osc_host::engine::{Outcome, TbExpect};
+use osc_adapter_link::request::{Outcome, TbExpect};
 use tinyboot_protocol::crc::{CRC_INIT, crc16};
 use tinyboot_protocol::{COMPAT_UNSET, EraseData, InfoData, VerifyData};
 
@@ -75,7 +75,7 @@ pub async fn select<P: Pipe>(
 /// Every device's id, sorted bytewise as sent: a depth-first walk of
 /// `select` prefixes that splits wherever more than one device answers. A
 /// lone reply short of its whole id is confirmed by both one-bit children
-/// (protocol sec 9.2): the device answers alone under its own and nothing
+/// (protocol sec 8.2): the device answers alone under its own and nothing
 /// answers under the other, else the prefix splits. On a clean bus it
 /// costs `3S + 2 + 2N - 3W` probes for `N` devices, `S` the prefixes two
 /// or more ids share, `W` the ids found by their whole length, which need
@@ -577,7 +577,7 @@ const CRC_NS_PER_BYTE: u64 = 3_000;
 /// Write's copy into the page buffer: two taken branches per byte, ~30
 /// HCLK.
 const COPY_NS_PER_BYTE: u64 = 700;
-/// V006 page erase and program maxima (protocol sec 9.4).
+/// V006 page erase and program maxima.
 const ERASE_NS: u64 = 3_000_000;
 const PROGRAM_NS: u64 = 2_000_000;
 /// A boot META update is an erase and a program (tinyboot-ch32

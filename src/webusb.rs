@@ -7,7 +7,7 @@ use js_sys::Promise;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
-use osc_host::link::record::USB_REQ_OPEN_SESSION;
+use osc_adapter_link::usb::USB_REQ_OPEN_SESSION;
 
 use crate::in_queue::InQueue;
 use crate::pipe::{OLD_ADAPTER, PID, Pipe, PipeError, VID};

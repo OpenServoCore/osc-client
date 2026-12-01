@@ -1,13 +1,12 @@
 //! The transport seam: a reliable ordered byte pipe to one adapter (the
-//! link contract in `osc_host::link::record`). Carrier chunking carries no
+//! link contract in `osc_adapter_link::record`). Carrier chunking carries no
 //! meaning -- records reassemble in the session.
 
 use std::fmt;
 use std::time::Duration;
 
-/// The osc-adapter's vendor device, 1209:0001.
-pub const VID: u16 = 0x1209;
-pub const PID: u16 = 0x0001;
+/// The osc-adapter's vendor device (link sec 8.1).
+pub use osc_adapter_link::usb::{PID, VID};
 
 /// A stalled OPEN_SESSION request: the adapter firmware predates it.
 #[cfg(any(feature = "nusb", all(feature = "webusb", target_arch = "wasm32")))]
@@ -19,7 +18,7 @@ pub trait Pipe {
     fn send(&mut self, bytes: &[u8]) -> impl Future<Output = Result<(), PipeError>>;
     /// The next delivered chunk (never empty). Pends until bytes arrive.
     fn recv(&mut self) -> impl Future<Output = Result<Vec<u8>, PipeError>>;
-    /// Let `d` of BUS time pass with the wire quiet -- the sec 8 pacing
+    /// Let `d` of BUS time pass with the wire quiet -- the pacing
     /// primitive (post-garble settles). Wall time by default; the fake
     /// adapter overrides with sim time so servo-side horizons really elapse.
     fn pause(&mut self, d: Duration) -> impl Future<Output = ()> {

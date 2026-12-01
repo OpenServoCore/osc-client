@@ -9,7 +9,7 @@ use std::fmt;
 
 use serde::Deserialize;
 
-use osc_protocol::version::unpack_version;
+use osc_servo_abi::version::unpack_version;
 
 pub const FORMAT: u8 = 2;
 
@@ -158,7 +158,7 @@ impl Registry {
     /// Pick the descriptor for a servo-reported (model, packed fw): same
     /// major, largest known minor at or below the servo's; while the major
     /// is 0, the servo's exact minor only, since a 0.x table promises no
-    /// compatibility (protocol sec 5.4). Patch is irrelevant to the layout.
+    /// compatibility. Patch is irrelevant to the layout.
     pub fn select(&self, model: u16, fw: u16) -> Selection<'_> {
         let (major, minor, _) = unpack_version(fw);
         let mut known = self.descriptors.iter().filter(|d| d.model_number == model);
@@ -320,7 +320,7 @@ fn write_uint(field: &Field, v: u64) -> Result<Vec<u8>, CodecError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use osc_protocol::version::pack_version;
+    use osc_servo_abi::version::pack_version;
 
     const MINIMAL: &str = r#"{
         "format": 2, "model": "osc-servo", "class": "servo", "model_number": 257,

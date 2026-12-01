@@ -1,16 +1,16 @@
 //! Sans-io session: record framing over the pipe's byte stream, both
-//! directions (link sec 3). Encoders reuse `osc_host::link::record`'s
+//! directions (link sec 3). Encoders reuse `osc_adapter_link::record`'s
 //! vocabulary (the wire truth); this module owns the decode direction the
 //! adapter never needs. One bus request is outstanding at a time by link
 //! contract; the seq makes any adapter/pipe disagreement loud.
 
-use osc_host::engine::{Command, TbExpect};
-use osc_host::link::record as rec;
+use osc_adapter_link::record as rec;
+use osc_adapter_link::request::{Command, TbExpect};
 
 use crate::error::LinkError;
 
 /// GET_INFO's result (link sec 4.1).
-pub use osc_host::link::record::Info as LinkInfo;
+pub use osc_adapter_link::record::Info as LinkInfo;
 
 /// The bus mode SET_BUS names (link sec 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,7 +107,7 @@ impl Session {
         };
         match cmd {
             Command::Exchange { id, inst, payload } => {
-                let body = exchange(0, id.as_byte(), inst.0, 0, payload);
+                let body = exchange(0, id.as_byte(), inst.as_byte(), 0, payload);
                 self.request(out, rec::OSC_EXCHANGE, &body)
             }
             Command::ExchangeStream {
@@ -119,7 +119,7 @@ impl Session {
                 let body = exchange(
                     rec::EXCHANGE_STREAM,
                     id.as_byte(),
-                    inst.0,
+                    inst.as_byte(),
                     *window_us,
                     payload,
                 );
@@ -242,13 +242,14 @@ fn decode(r: &[u8]) -> Result<Record, LinkError> {
 
 // Re-exported so callers can name the submit vocabulary without a direct
 // osc-host dep.
-pub use osc_host::engine::Command as EngineCommand;
+pub use osc_adapter_link::request::Command as EngineCommand;
 
 #[cfg(test)]
 mod tests {
-    use osc_host::engine::Outcome;
-    use osc_host::link::record::ExchangeResult;
-    use osc_protocol::wire::{BaudRate, Id, Inst, Opcode};
+    use osc_adapter_link::record::ExchangeResult;
+    use osc_adapter_link::request::Outcome;
+    use osc_protocol::wire::{Id, Inst, Opcode};
+    use osc_servo_abi::baud::BaudRate;
 
     use super::*;
 
@@ -354,7 +355,7 @@ mod tests {
                 },
             ]
         );
-        let ping = Inst::instruction(Opcode::Ping, 0).0;
+        let ping = Inst::instruction(Opcode::Ping, 0).as_byte();
         let mut want = vec![3, 0, rec::GET_INFO, 0, 0];
         want.extend_from_slice(&[8, 0, rec::SET_BUS, 1, 0, rec::MODE_OSC, 0x80, 0x84, 0x1E, 0]);
         want.extend_from_slice(&[10, 0, rec::OSC_EXCHANGE, 2, 0, 0, 5, ping, 0, 0, 0, 0]);

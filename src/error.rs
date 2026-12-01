@@ -1,4 +1,4 @@
-//! Three-layer errors mirroring protocol sec 5.3, plus the carrier:
+//! Three-layer errors mirroring protocol sec 4.3, plus the carrier:
 //! the pipe died / the link refused or desynced / the frame layer went
 //! silent / the servo answered a non-OK result. ALERT is a flag on replies
 //! (device layer, orthogonal), never an error.
@@ -33,7 +33,7 @@ pub enum Error {
     /// A firmware install the host stopped.
     Install(InstallError),
     /// The servo runs firmware of another table layout than this host's
-    /// protocol block constants (`osc_protocol::table::LAYOUT_MINOR`): no
+    /// protocol block constants (`osc_servo_abi::table::LAYOUT_MINOR`): no
     /// block was read or written. The firmware update reaches it.
     Layout {
         /// The packed version the servo reported.
@@ -78,7 +78,7 @@ pub enum RejectReason {
 
 impl RejectReason {
     pub fn from_byte(b: u8) -> Self {
-        use osc_host::link::record as rec;
+        use osc_adapter_link::record as rec;
         match b {
             rec::ERR_MALFORMED => RejectReason::Malformed,
             rec::ERR_UNKNOWN_KIND => RejectReason::UnknownKind,
@@ -110,13 +110,13 @@ impl fmt::Display for Error {
             Error::Lut(e) => write!(f, "{e}"),
             Error::Install(e) => write!(f, "{e}"),
             Error::Layout { fw } => {
-                let (major, minor, patch) = osc_protocol::version::unpack_version(*fw);
+                let (major, minor, patch) = osc_servo_abi::version::unpack_version(*fw);
                 write!(
                     f,
                     "the servo runs firmware {major}.{minor}.{patch}, this host speaks the \
                      {}.{} table: update the servo's firmware first",
-                    osc_protocol::table::LAYOUT_MAJOR,
-                    osc_protocol::table::LAYOUT_MINOR
+                    osc_servo_abi::table::LAYOUT_MAJOR,
+                    osc_servo_abi::table::LAYOUT_MINOR
                 )
             }
         }

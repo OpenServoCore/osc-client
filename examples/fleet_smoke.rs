@@ -5,7 +5,7 @@
 use osc_client::blocking::Client;
 use osc_client::nusb::NusbPipe;
 use osc_client::{Error, Id};
-use osc_servo_core::regions::control::addr::lifecycle::GOAL_POSITION;
+use osc_servo_abi::table::control::addr::lifecycle::GOAL_POSITION;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut c = Client::connect(NusbPipe::open()?)?;

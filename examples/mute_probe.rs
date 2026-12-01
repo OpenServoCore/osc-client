@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use osc_client::blocking::Client;
 use osc_client::nusb::NusbPipe;
 use osc_client::{BaudRate, Error, Id};
-use osc_protocol::table;
+use osc_servo_abi::table;
 
 /// Round-robin ping until every id answers; per-id dead time from `t0`.
 fn wait_reunion(
@@ -49,7 +49,11 @@ fn report(tag: &str, dead: &[(Id, Option<Duration>)]) {
 /// sweep at the new rate decide.
 fn migrate(c: &mut Client<NusbPipe>, order: &[Id], rate: BaudRate) -> Result<Instant, Error> {
     for &id in order {
-        match c.write(id, table::BAUD_RATE_IDX, &[rate.as_idx()]) {
+        match c.write(
+            id,
+            table::addr::config::common::BAUD_RATE_IDX,
+            &[rate.as_idx()],
+        ) {
             Ok(()) => {}
             Err(Error::Timeout { .. }) => {
                 println!(
@@ -155,7 +159,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("rescue sweep took {:.3?}", t1.elapsed());
             // Leave the bench at 1M.
             for &id in &ids {
-                c.write(id, table::BAUD_RATE_IDX, &[BaudRate::B1000000.as_idx()])?;
+                c.write(
+                    id,
+                    table::addr::config::common::BAUD_RATE_IDX,
+                    &[BaudRate::B1000000.as_idx()],
+                )?;
             }
             c.host_baud(BaudRate::B1000000)?;
             let t0 = Instant::now();

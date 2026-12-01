@@ -2,7 +2,7 @@
 //! phase 4). Transport-generic: an async [`Client`] drives the adapter's
 //! record pipe over any [`pipe::Pipe`]; [`blocking`] wraps it for
 //! synchronous callers. Register access is raw addr+len; protocol-normative
-//! common registers arrive as osc-protocol consts, per-model names through
+//! common registers arrive as osc-servo-abi consts, per-model names through
 //! a [`descriptor`] the caller supplies (none is compiled in).
 //!
 //! All protocol timing lives in the adapter's engine; the only clock here is
@@ -43,6 +43,7 @@ pub use client::{
 pub use error::{Error, LinkError, RejectReason};
 pub use session::BusMode;
 
-pub use osc_host::engine::{Outcome, TbExpect};
-pub use osc_host::link::record;
-pub use osc_protocol::wire::{BaudRate, Id, Inst, MgmtOp, Opcode, ResultCode};
+pub use osc_adapter_link::record;
+pub use osc_adapter_link::request::{Outcome, TbExpect};
+pub use osc_protocol::wire::{Id, Inst, MgmtOp, Opcode, ResultCode};
+pub use osc_servo_abi::baud::BaudRate;

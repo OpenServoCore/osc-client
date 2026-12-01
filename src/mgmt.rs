@@ -1,13 +1,14 @@
 //! MGMT choreographies: client policy over engine evidence (the walk and
 //! its verdicts live here by phase-2 ruling -- the engine only ships
 //! WireEvidence). Register-touching halves (set_baud, cal_verify) name only
-//! the sec 5.4 common block; SAVE has no client-side guard by design (the
+//! the common block; SAVE has no client-side guard by design (the
 //! servo self-gates and answers `access`).
 
 use osc_protocol::build;
-use osc_protocol::frame::Reboot;
-use osc_protocol::table;
-use osc_protocol::wire::{BaudRate, Id, Inst, MgmtOp, Opcode, ResultCode, UID_LEN};
+use osc_protocol::frame::RebootReq as Reboot;
+use osc_protocol::wire::{Id, Inst, Opcode, ResultCode, UID_LEN};
+use osc_servo_abi::baud::BaudRate;
+use osc_servo_abi::table;
 
 use crate::client::{Client, Reply};
 use crate::error::Error;
@@ -25,7 +26,7 @@ impl std::fmt::Debug for Uid {
     }
 }
 
-/// LSB-first bit order, protocol sec 9.2: bit k of the UID stream is
+/// LSB-first bit order, protocol sec 8.2: bit k of the UID stream is
 /// `uid[k/8] >> (k%8) & 1` -- the order the UART shifts onto the wire.
 fn bit(uid: &[u8; UID_LEN], k: u8) -> bool {
     uid[k as usize / 8] >> (k % 8) & 1 != 0
@@ -126,7 +127,7 @@ async fn probe_settled<P: Pipe>(
     Ok(verdict)
 }
 
-/// The protocol sec 9.2 prefix walk: O(bits x N) probes plus two confirm
+/// The protocol sec 8.2 prefix walk: O(bits x N) probes plus two confirm
 /// probes per servo. A full-depth collision verdict is retried (slot draws
 /// re-roll per probe); a leaf that never resolves is skipped rather than
 /// failing the walk.
@@ -236,13 +237,13 @@ pub async fn find_bus_baud<P: Pipe>(c: &mut Client<P>) -> Result<Option<BaudRate
 /// Broadcast ASSIGN: the sole UID matcher takes `new_id` and acks from it.
 pub async fn assign<P: Pipe>(c: &mut Client<P>, uid: &Uid, new_id: Id) -> Result<(), Error> {
     let mut p = [0u8; 2 + UID_LEN + 1];
-    let n = build::mgmt_assign(&mut p, &uid.0, new_id.as_byte()).expect("assign payload fits");
+    let n = build::mgmt_assign(&mut p, &uid.0, new_id).expect("assign payload fits");
     let inst = Inst::instruction(Opcode::Mgmt, 0);
     let reply = c.exchange(Id::BROADCAST, inst, &p[..n]).await?;
     expect_ok_from(&reply, new_id)
 }
 
-/// Broadcast CAL trains (>= 2 per protocol sec 9.3 boot guidance: the
+/// Broadcast CAL trains (>= 2 per protocol sec 8.3 boot guidance: the
 /// second train finishes weak-step chips), blind: no readback. See
 /// [`cal_verify`] for the per-servo convergence trace.
 pub async fn cal<P: Pipe>(
@@ -263,16 +264,16 @@ pub async fn cal<P: Pipe>(
 /// MGMT SAVE: the servo gates it itself (torque on answers `access`), so
 /// there is no client-side pre-check by design.
 pub async fn save<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<(), Error> {
-    mgmt_op(c, id, MgmtOp::Save).await
+    mgmt_op(c, id, build::mgmt_save).await
 }
 
-/// MGMT REBOOT back into the app (protocol sec 9.5).
+/// MGMT REBOOT back into the app (protocol sec 8.5).
 pub async fn reboot<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<(), Error> {
     reboot_into(c, id, Reboot::App).await
 }
 
 /// MGMT REBOOT into the bootloader, which then runs at `baud` (protocol
-/// sec 9.6).
+/// sec 8.6).
 pub async fn reboot_bootloader<P: Pipe>(
     c: &mut Client<P>,
     id: Id,
@@ -281,7 +282,11 @@ pub async fn reboot_bootloader<P: Pipe>(
     reboot_into(c, id, Reboot::Bootloader(baud)).await
 }
 
-async fn reboot_into<P: Pipe>(c: &mut Client<P>, id: Id, reboot: Reboot) -> Result<(), Error> {
+async fn reboot_into<P: Pipe>(
+    c: &mut Client<P>,
+    id: Id,
+    reboot: Reboot<BaudRate>,
+) -> Result<(), Error> {
     let mut p = [0u8; 3];
     let n = build::mgmt_reboot(&mut p, reboot).expect("reboot payload fits");
     let inst = Inst::instruction(Opcode::Mgmt, 0);
@@ -290,12 +295,17 @@ async fn reboot_into<P: Pipe>(c: &mut Client<P>, id: Id, reboot: Reboot) -> Resu
 }
 
 pub async fn factory<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<(), Error> {
-    mgmt_op(c, id, MgmtOp::Factory).await
+    mgmt_op(c, id, build::mgmt_factory).await
 }
 
-async fn mgmt_op<P: Pipe>(c: &mut Client<P>, id: Id, op: MgmtOp) -> Result<(), Error> {
+/// A MGMT sub-op with no args: `build` is its payload builder.
+async fn mgmt_op<P: Pipe>(
+    c: &mut Client<P>,
+    id: Id,
+    build: fn(&mut [u8]) -> Result<usize, build::Error>,
+) -> Result<(), Error> {
     let mut p = [0u8; 2];
-    let n = build::mgmt(&mut p, op).expect("bare mgmt payload fits");
+    let n = build(&mut p).expect("bare mgmt payload fits");
     let inst = Inst::instruction(Opcode::Mgmt, 0);
     let reply = c.exchange(id, inst, &p[..n]).await?;
     expect_ok_from(&reply, id)
@@ -310,7 +320,7 @@ pub async fn rescue_sweep<P: Pipe>(
     ping_sweep(c, ids).await
 }
 
-/// Fleet baud migration, servo-first (protocol sec 8): every target acks
+/// Fleet baud migration, servo-first: every target acks
 /// the register write at the old rate and applies it deferred, then the
 /// host follows, then the ping sweep reports the reunion.
 pub async fn set_baud<P: Pipe>(
@@ -324,7 +334,14 @@ pub async fn set_baud<P: Pipe>(
         c.check_layout(id).await?;
     }
     for &id in ids {
-        match c.write(id, table::BAUD_RATE_IDX, &[rate.as_idx()]).await {
+        match c
+            .write(
+                id,
+                table::addr::config::common::BAUD_RATE_IDX,
+                &[rate.as_idx()],
+            )
+            .await
+        {
             Ok(()) => {}
             // Indeterminate: the servo may have applied with the ack lost
             // (silicon-observed), and a retry at the old rate can only
@@ -334,7 +351,7 @@ pub async fn set_baud<P: Pipe>(
         }
     }
     c.host_baud(rate).await?;
-    // sec 8 pacing: the write burst was cross-rate garble to every servo
+    // Pacing: the write burst was cross-rate garble to every servo
     // that already applied -- one settle of quiet lets parked resolvers
     // starve out before the sweep asks for proof of life.
     settle(c).await;
@@ -350,7 +367,7 @@ pub struct CalTrace {
 }
 
 impl CalTrace {
-    /// Converged = the last two trains agreed (protocol sec 9.3: a train
+    /// Converged = the last two trains agreed (protocol sec 8.3: a train
     /// that moves nothing has nothing left to move).
     pub fn converged(&self) -> bool {
         matches!(self.trims.as_slice(), [.., a, b] if a == b)
@@ -379,7 +396,9 @@ pub async fn cal_verify<P: Pipe>(
     for _ in 0..trains {
         cal(c, 1, gap_us, gaps).await?;
         for trace in &mut traces {
-            let b = c.read(trace.id, table::TRIM_STEPS, 1).await?;
+            let b = c
+                .read(trace.id, table::addr::telemetry::common::TRIM_STEPS, 1)
+                .await?;
             trace.trims.push(*b.first().unwrap_or(&0) as i8);
         }
     }
@@ -400,7 +419,7 @@ async fn ping_sweep<P: Pipe>(c: &mut Client<P>, ids: &[Id]) -> Result<Vec<(Id, b
 }
 
 fn expect_ok_from(reply: &Reply, id: Id) -> Result<(), Error> {
-    use osc_host::engine::Outcome;
+    use osc_adapter_link::request::Outcome;
     if let Outcome::Timeout { slot } = reply.outcome {
         return Err(Error::Timeout { slot });
     }

@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use nusb::transfer::{Control, ControlType, Queue, Recipient, RequestBuffer, TransferError};
-use osc_host::link::record::USB_REQ_OPEN_SESSION;
+use osc_adapter_link::usb::USB_REQ_OPEN_SESSION;
 
 use crate::pipe::{OLD_ADAPTER, PID, Pipe, PipeError, VID};
 

@@ -4,8 +4,9 @@
 use std::time::Duration;
 
 use futures_lite::future::block_on;
-use osc_host::engine::TbExpect;
-use osc_protocol::wire::{BaudRate, Id, Inst};
+use osc_adapter_link::request::TbExpect;
+use osc_protocol::wire::{Id, Inst};
+use osc_servo_abi::baud::BaudRate;
 
 use crate::boot::{
     self, BootDevice, BootInfo, Chosen, Device, Image, Progress, Report, ResetFlags, Selected,
@@ -75,7 +76,7 @@ impl<P: Pipe> Client<P> {
         block_on(self.0.exchange_stream(id, inst, payload, window))
     }
 
-    /// Quiet bus time (sec 8 pacing): wall time on hardware, sim time on
+    /// Quiet bus time: wall time on hardware, sim time on
     /// the fake adapter.
     pub fn pause(&mut self, d: Duration) {
         block_on(self.0.pause(d));

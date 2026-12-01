@@ -6,7 +6,8 @@
 
 use std::time::Duration;
 
-use osc_protocol::wire::{BaudRate, Id};
+use osc_protocol::wire::Id;
+use osc_servo_abi::baud::BaudRate;
 
 use super::{BootInfo, CRC_NS_PER_BYTE, Image, MARGIN};
 use crate::client::Client;
@@ -302,7 +303,7 @@ async fn session<P: Pipe>(
 }
 
 fn osc_mode<P: Pipe>(c: &Client<P>) -> Result<(), Error> {
-    use osc_host::link::record::MODE_OSC;
+    use osc_adapter_link::record::MODE_OSC;
     if c.info().mode != MODE_OSC {
         return Err(Error::Link(LinkError::Rejected(RejectReason::WrongMode)));
     }

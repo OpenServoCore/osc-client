@@ -357,7 +357,7 @@ impl From<osc_client::common::Health> for Health {
     }
 }
 
-/// The stored state and the refused modes (protocol sec 5.7): which
+/// The stored state and the refused modes: which
 /// images boot did not load, whether anything changed since SAVE (both
 /// information), and the modes the belt refuses now, with the kernel's
 /// latched fault beside them.
@@ -429,7 +429,7 @@ impl From<osc_client::pos_lut::PosLut> for PosLut {
     }
 }
 
-/// One collected TEL burst (protocol sec 5.6): the CRC-clean stream frame
+/// One collected TEL burst (protocol sec 4.4): the CRC-clean stream frame
 /// payloads in arrival order (byte 0 is the stream_seq; a dropped frame
 /// is a seq hole plus `garble`), `complete` false when the window expired
 /// before the LAST-flagged frame.
@@ -447,7 +447,7 @@ pub struct TelBurst {
     pub trailing: bool,
 }
 
-/// One TEL stream frame payload split (protocol sec 5.6): the head and the
+/// One TEL stream frame payload split (protocol sec 4.4): the head and the
 /// rows (`rowBytes` each, the count from `LEN`).
 #[derive(Debug, Clone, Serialize, Tsify)]
 #[serde(rename_all = "camelCase")]
@@ -472,7 +472,7 @@ impl From<osc_protocol::tel::StreamFrame<'_>> for TelStreamFrame {
     }
 }
 
-/// One run of table bytes a TEL row copies (protocol sec 5.6): `len`
+/// One run of table bytes a TEL row copies (protocol sec 4.4): `len`
 /// bytes from `addr`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Tsify)]
 pub struct TelChunk {
