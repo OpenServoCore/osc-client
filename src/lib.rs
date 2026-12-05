@@ -1,5 +1,5 @@
-//! osc-client -- the host-side client for the osc-native bus (host-band
-//! phase 4). Transport-generic: an async [`Client`] drives the adapter's
+//! osc-client -- the host-side client for the osc-native bus.
+//! It is transport-generic. An async [`Client`] drives the adapter's
 //! record pipe over any [`pipe::Pipe`]; [`blocking`] wraps it for
 //! synchronous callers. Register access is raw addr+len; protocol-normative
 //! common registers arrive as osc-servo-abi consts, per-model names through

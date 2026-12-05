@@ -1,5 +1,5 @@
 //! MGMT choreographies: client policy over engine evidence (the walk and
-//! its verdicts live here by phase-2 ruling -- the engine only ships
+//! its verdicts are here -- the engine only ships
 //! WireEvidence). Register-touching halves (set_baud, cal_verify) name only
 //! the common block; SAVE has no client-side guard by design (the
 //! servo self-gates and answers `access`).
