@@ -1,4 +1,4 @@
-//! Live-bench smoke for landing 1: connect over USB, sweep the fleet, chain
+//! Live-bench smoke test: connect over USB, sweep the fleet, chain
 //! it, and run the first real ENUM walk. Read-only against the bus (pings,
 //! reads, broadcast ENUM probes).
 
