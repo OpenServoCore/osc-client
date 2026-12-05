@@ -38,7 +38,7 @@ pub struct Identity {
 /// TELEMETRY-COMMON front: alarm, unsaved, applied trim, transport counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Health {
-    /// The protocol sec 4.3 alarm register -- nonzero is what sets ALERT.
+    /// The protocol sec 4.3 alarm register - nonzero is what sets ALERT.
     pub fault_flags: u8,
     /// A persisted byte (CONFIG, CALIB, PROFILE, the position table)
     /// changed since boot or the last SAVE (protocol sec 8.4).
@@ -78,7 +78,7 @@ pub async fn health<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<Health, Error>
     })
 }
 
-/// Zero both transport counters -- contiguous by the table layout, so a
+/// Zero both transport counters - contiguous by the table layout, so a
 /// single 8-byte write clears them atomically.
 pub async fn clear_counters<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<(), Error> {
     c.check_layout(id).await?;

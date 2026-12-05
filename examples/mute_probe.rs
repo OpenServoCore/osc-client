@@ -1,6 +1,6 @@
 //! Fleet-mute characterization driver (transport open item): migrate toward
 //! a target rate, then round-robin ping with timestamps until every servo
-//! answers -- per-servo dead time, over N migration cycles.
+//! answers - per-servo dead time, over N migration cycles.
 //!
 //!   mute_probe cycles <n> <id...>       1M -> 3M -> 1M cycles, dead times
 //!   mute_probe order <n> <id...>        reversed write order each odd cycle
@@ -45,7 +45,7 @@ fn report(tag: &str, dead: &[(Id, Option<Duration>)]) {
 
 /// Write baud registers in the given order, switch the host, stamp t0.
 /// A timed-out baud write is INDETERMINATE (the servo may have applied it
-/// with the ack lost -- silicon-observed); never retry, let the reunion
+/// with the ack lost - silicon-observed); never retry, let the reunion
 /// sweep at the new rate decide.
 fn migrate(c: &mut Client<NusbPipe>, order: &[Id], rate: BaudRate) -> Result<Instant, Error> {
     for &id in order {
@@ -56,10 +56,7 @@ fn migrate(c: &mut Client<NusbPipe>, order: &[Id], rate: BaudRate) -> Result<Ins
         ) {
             Ok(()) => {}
             Err(Error::Timeout { .. }) => {
-                println!(
-                    "  (baud ack LOST from id {} -- indeterminate)",
-                    id.as_byte()
-                );
+                println!("  (baud ack LOST from id {} - indeterminate)", id.as_byte());
             }
             Err(e) => return Err(e),
         }

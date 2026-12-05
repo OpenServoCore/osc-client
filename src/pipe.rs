@@ -1,6 +1,6 @@
 //! The transport seam: a reliable ordered byte pipe to one adapter (the
 //! link contract in `osc_adapter_link::record`). Carrier chunking carries no
-//! meaning -- records reassemble in the session.
+//! meaning - records reassemble in the session.
 
 use std::fmt;
 use std::time::Duration;
@@ -18,7 +18,7 @@ pub trait Pipe {
     fn send(&mut self, bytes: &[u8]) -> impl Future<Output = Result<(), PipeError>>;
     /// The next delivered chunk (never empty). Pends until bytes arrive.
     fn recv(&mut self) -> impl Future<Output = Result<Vec<u8>, PipeError>>;
-    /// Let `d` of BUS time pass with the wire quiet -- the pacing
+    /// Let `d` of BUS time pass with the wire quiet - the pacing
     /// primitive (post-garble settles). Wall time by default; the fake
     /// adapter overrides with sim time so servo-side horizons really elapse.
     fn pause(&mut self, d: Duration) -> impl Future<Output = ()> {
@@ -30,7 +30,7 @@ pub trait Pipe {
 pub enum PipeError {
     /// Transport failure (USB error, device gone).
     Io(String),
-    /// The pipe produced nothing within the client's guard window -- a dead
+    /// The pipe produced nothing within the client's guard window - a dead
     /// or wedged adapter, not a protocol timeout (the engine owns those).
     Stalled,
 }

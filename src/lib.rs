@@ -1,4 +1,4 @@
-//! osc-client -- the host-side client for the osc-native bus.
+//! osc-client - the host-side client for the osc-native bus.
 //! It is transport-generic. An async [`Client`] drives the adapter's
 //! record pipe over any [`pipe::Pipe`]; [`blocking`] wraps it for
 //! synchronous callers. Register access is raw addr+len; protocol-normative
