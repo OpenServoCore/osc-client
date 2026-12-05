@@ -404,4 +404,8 @@ impl<P: Pipe> Client<P> {
     pub fn reset_capture(&mut self) -> Result<(), Error> {
         block_on(self.0.reset_capture())
     }
+
+    pub fn panic_adapter(&mut self) -> Result<(), Error> {
+        block_on(self.0.panic_adapter())
+    }
 }

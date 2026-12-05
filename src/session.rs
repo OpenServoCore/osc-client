@@ -219,6 +219,10 @@ impl Session {
     pub fn encode_capture_reset(&mut self, out: &mut Vec<u8>) -> Tag {
         self.request(out, rec::CAPTURE_RESET, &[])
     }
+
+    pub fn encode_adapter_panic(&mut self, out: &mut Vec<u8>) -> Tag {
+        self.request(out, rec::ADAPTER_PANIC, &[])
+    }
 }
 
 /// `r` is everything after `len`, at least kind and seq.
@@ -270,14 +274,18 @@ mod tests {
             trailing: true,
             laps: 2,
         };
-        let done = rec::done(&mut buf, 9, rec::OSC_EXCHANGE, |d| r.write(d)).to_vec();
+        let done = rec::done(&mut buf, 9, rec::OSC_EXCHANGE, |d| r.write(d))
+            .unwrap()
+            .to_vec();
         let Ok(Some(Record::Done { seq, kind, result })) = decode_one(&done) else {
             panic!("not a DONE");
         };
         assert_eq!((seq, kind), (9, rec::OSC_EXCHANGE));
         assert_eq!(ExchangeResult::parse(&result), Some(r));
 
-        let frame = rec::osc_frame(&mut buf, 3, 2, 5, 0x80, (&[1], &[2])).to_vec();
+        let frame = rec::osc_frame(&mut buf, 3, 2, 5, 0x80, (&[1u8, 2][..]).into())
+            .unwrap()
+            .to_vec();
         assert_eq!(
             decode_one(&frame),
             Ok(Some(Record::Frame {
@@ -287,7 +295,9 @@ mod tests {
             }))
         );
 
-        let error = rec::error(&mut buf, 4, rec::SET_BUS, rec::ERR_BAD_RATE).to_vec();
+        let error = rec::error(&mut buf, 4, rec::SET_BUS, rec::ERR_BAD_RATE)
+            .unwrap()
+            .to_vec();
         assert_eq!(
             decode_one(&error),
             Ok(Some(Record::Error {

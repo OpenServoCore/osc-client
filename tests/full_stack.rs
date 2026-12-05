@@ -194,6 +194,21 @@ fn gread_chains_in_slot_order() {
 }
 
 #[test]
+fn a_burst_cut_by_a_short_packet_anywhere_reads_the_same() {
+    let mut c = fleet(&[1, 2, 3]);
+    let ids = [Id::new(1), Id::new(2), Id::new(3)];
+    let whole = c.gread(&ids, GOAL_VELOCITY, 4).expect("gread");
+    // Three FRAMEs of 12 bytes and a DONE of 19: every cut from the first byte
+    // to the DONE falls on a record boundary or inside a record.
+    for at in 1..64 {
+        c.pipe_mut().cut_next_read(at);
+        let cut = c.gread(&ids, GOAL_VELOCITY, 4).expect("gread");
+        assert_eq!(cut.statuses, whole.statuses, "cut at {at}");
+        assert_eq!(cut.timeout_slot, None);
+    }
+}
+
+#[test]
 fn gwrite_fans_out_per_target_values() {
     let mut c = fleet(&[1, 2]);
     let a = 0x0000_00AAu32.to_le_bytes();
@@ -2007,6 +2022,15 @@ mod wire {
         c.reset_capture().expect("reset");
         let drain = c.drain_edges().expect("drain after reset");
         assert!(drain.edges.is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "attempt to divide by zero")]
+    fn panic_adapter_reaches_the_adapters_panic() {
+        let mut c = fleet(&[5]);
+        // The fake adapter runs the link server in this process, so the
+        // adapter's panic is the test's.
+        let _ = c.panic_adapter();
     }
 
     #[test]

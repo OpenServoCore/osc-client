@@ -178,6 +178,10 @@ pub struct FakePipe {
     windings: Vec<Winding>,
     lose: u32,
     deaf: u8,
+    /// Where the next read ends early (see [`FakePipe::cut_next_read`]).
+    cut: Option<usize>,
+    /// Bytes the adapter sent that the last read left for the next one.
+    held: Vec<u8>,
 }
 
 impl FakePipe {
@@ -202,6 +206,8 @@ impl FakePipe {
             windings: servo_ids.iter().map(|_| Winding::default()).collect(),
             lose: 0,
             deaf: (1..=0xF9).find(|i| !servo_ids.contains(i)).unwrap_or(0xF9),
+            cut: None,
+            held: Vec::new(),
         }
     }
 
@@ -211,6 +217,15 @@ impl FakePipe {
     /// as it does on a frame a servo dropped (protocol sec 4.3).
     pub fn lose_next(&mut self, n: u32) {
         self.lose = n;
+    }
+
+    /// The next read ends after `at` bytes, as a host read does at a short
+    /// packet, and the bytes past it come with the read after. The adapter
+    /// sends such a packet where its IN queue wraps, at any record boundary
+    /// (link sec 8.1). A cut inside a record stands for any other place a
+    /// transfer may end.
+    pub fn cut_next_read(&mut self, at: usize) {
+        self.cut = Some(at);
     }
 
     /// Reach into the rig (seed UIDs, peek tables, read diag counters).
@@ -328,7 +343,11 @@ impl Pipe for FakePipe {
     }
 
     async fn recv(&mut self) -> Result<Vec<u8>, PipeError> {
-        let out = self.sim.link_recv();
+        let mut out = std::mem::take(&mut self.held);
+        out.extend(self.sim.link_recv());
+        if let Some(at) = self.cut.take().filter(|&at| at < out.len()) {
+            self.held = out.split_off(at);
+        }
         if out.is_empty() {
             // Every send resolves its records synchronously (sim time), so
             // an empty recv means the client awaits something that will

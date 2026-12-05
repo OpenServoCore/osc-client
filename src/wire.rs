@@ -131,13 +131,7 @@ impl<P: Pipe> Client<P> {
         let mut out = Vec::new();
         let tag = self.session.encode_edge_drain(&mut out, u8::MAX);
         let result = self.request_done(&out, tag).await?;
-        let (overflow, now, falls, rises) =
-            parse_edges(&result).ok_or(Error::Link(LinkError::Malformed))?;
-        Ok(EdgeDrain {
-            edges: unwrap_drain(&mut self.anchor, now, &falls, &rises),
-            overflow,
-            now,
-        })
+        decode_drain(&mut self.anchor, &result).ok_or(Error::Link(LinkError::Malformed))
     }
 
     /// Drop undrained captures and the sticky overflow flag.
@@ -149,6 +143,16 @@ impl<P: Pipe> Client<P> {
         Ok(())
     }
 
+    /// Make the adapter's firmware panic (link sec 9). Nothing answers the
+    /// request: the adapter resets and leaves USB, and this client's
+    /// session ends. A new connection reads the panic's crash fields in
+    /// INFO.
+    pub async fn panic_adapter(&mut self) -> Result<(), Error> {
+        let mut out = Vec::new();
+        self.session.encode_adapter_panic(&mut out);
+        Ok(self.pipe.send(&out).await?)
+    }
+
     /// A wire op's DONE: the tick the adapter released the wire.
     async fn await_release(&mut self, out: &[u8], tag: Tag) -> Result<u32, Error> {
         match self.request_done(out, tag).await?[..] {
@@ -156,6 +160,30 @@ impl<P: Pipe> Client<P> {
             _ => Err(Error::Link(LinkError::Malformed)),
         }
     }
+}
+
+/// Decodes EDGE_DRAIN results that the caller requested in its own
+/// transfers, onto one timeline as [`Client::drain_edges`] does. A new
+/// decoder starts as after a capture reset, so the caller makes one per
+/// CAPTURE_RESET it sends.
+#[derive(Default)]
+pub struct EdgeDecoder(EdgeAnchor);
+
+impl EdgeDecoder {
+    /// Returns the drain, or `None` when `result` is not an EDGE_DRAIN
+    /// result.
+    pub fn decode(&mut self, result: &[u8]) -> Option<EdgeDrain> {
+        decode_drain(&mut self.0, result)
+    }
+}
+
+fn decode_drain(anchor: &mut EdgeAnchor, result: &[u8]) -> Option<EdgeDrain> {
+    let (overflow, now, falls, rises) = parse_edges(result)?;
+    Some(EdgeDrain {
+        edges: unwrap_drain(anchor, now, &falls, &rises),
+        overflow,
+        now,
+    })
 }
 
 /// EDGE_DRAIN's result: `flags(1) now(4) fall_n(1) rise_n(1) falls rises`
@@ -460,5 +488,25 @@ mod tests {
             [1_060, 1_080, 1_100],
             "true timeline, not floor-relative"
         );
+    }
+
+    #[test]
+    fn a_decoder_chains_raw_drain_results_onto_one_timeline() {
+        let raw = |now: u32, falls: &[u16], rises: &[u16]| {
+            let mut r = vec![0];
+            r.extend_from_slice(&now.to_le_bytes());
+            r.extend_from_slice(&[falls.len() as u8, rises.len() as u8]);
+            for t in falls.iter().chain(rises) {
+                r.extend_from_slice(&t.to_le_bytes());
+            }
+            r
+        };
+        let mut d = EdgeDecoder::default();
+        let a = d.decode(&raw(0x0001_0010, &[0xFFF0], &[])).expect("parses");
+        assert_eq!(ticks(&a.edges), [0x0000_FFF0]);
+        assert_eq!(a.now, 0x0001_0010);
+        let b = d.decode(&raw(0x0001_0100, &[], &[0x000C])).expect("parses");
+        assert_eq!(ticks(&b.edges), [0x0001_000C], "the rise chains forward");
+        assert!(d.decode(&[0, 1, 2]).is_none(), "a short result");
     }
 }
