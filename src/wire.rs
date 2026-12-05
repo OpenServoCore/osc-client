@@ -211,7 +211,7 @@ fn parse_edges(r: &[u8]) -> Option<(bool, u32, Vec<u16>, Vec<u16>)> {
 /// stalled gap straddles a page boundary between a fall and its rise (a
 /// split timeline decodes every character as zero), so both rings feed
 /// one chain. `tick` is the composed anchor; `lead` is the polarity the
-/// wire produces next -- Low after a reset, because the bus idles high.
+/// wire produces next - Low after a reset, because the bus idles high.
 /// `carry` holds falls whose partner rises were still undrained at the
 /// batch end, deferred until those rises arrive.
 pub(crate) struct EdgeAnchor {
@@ -233,14 +233,14 @@ impl Default for EdgeAnchor {
 /// How far behind a drain's `now` the anchor floor sits, capture ticks. An
 /// edge can land in the ring after the drain's snapshot yet before its
 /// `now` latch, so it arrives one batch later with a tick slightly before
-/// that `now` -- the floor must clear the whole snapshot-to-latch window.
+/// that `now` - the floor must clear the whole snapshot-to-latch window.
 /// ~230 us at 18 MHz, orders above the server's us-scale dispatch and
 /// well under the 3.6 ms wrap.
 const ANCHOR_GUARD: u32 = 4096;
 
 /// Compose one drain's 16-bit ticks into the 32-bit timeline. The two
-/// rings merge by ALTERNATION -- edges on a physical wire strictly
-/// alternate polarity, and `lead` carries the phase across batches -- then
+/// rings merge by ALTERNATION - edges on a physical wire strictly
+/// alternate polarity, and `lead` carries the phase across batches - then
 /// every tick places at the first u32 at or after its predecessor on the
 /// single anchor chain (each ring is chronological, and the merge makes
 /// the pair chronological). Correct for arbitrarily late drains: a batch
@@ -248,7 +248,7 @@ const ANCHOR_GUARD: u32 = 4096;
 /// aliasing by whole wraps, and it cannot split across polarities because
 /// there is only one chain. Absolute placement needs the anchor within a
 /// wrap of the next edge: ONLY an empty drain lifts it (to
-/// `now - ANCHOR_GUARD`) -- empty proves the rings held nothing older,
+/// `now - ANCHOR_GUARD`) - empty proves the rings held nothing older,
 /// while a clamped non-empty drain may still hide backlog a floor must
 /// not overtake. Live polling drains empty through quiet stretches, so
 /// real gaps stay exact; only a wire gap over a wrap with no empty drain
@@ -421,7 +421,7 @@ mod tests {
         // rings while `now` keeps moving. The floor must not rise over
         // that backlog: the next batch has to chain off the last drained
         // edge, not alias up by whole wraps (the 3M hot-loop reply-tail
-        // regression -- its ~110 falls span two clamped drains).
+        // regression - its ~110 falls span two clamped drains).
         let mut a = EdgeAnchor::default();
         let b1 = unwrap_drain(&mut a, 40_000, &[10_000, 12_000], &[11_000, 13_000]);
         assert_eq!(ticks(&b1), [10_000, 11_000, 12_000, 13_000]);

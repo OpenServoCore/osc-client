@@ -1,5 +1,5 @@
 //! The hot loop as a mechanism: configure a [`Cycle`] once,
-//! then [`Cycle::step`] forever -- GWRITE(HOLD) per group, one COMMIT so the
+//! then [`Cycle::step`] forever - GWRITE(HOLD) per group, one COMMIT so the
 //! fleet applies in the same instant, then the telemetry GREAD. The chain is
 //! the implicit ack: a rejected write surfaces as ALERT on that servo's
 //! status. Pacing is the caller's; there is no timer here.

@@ -26,7 +26,7 @@ pub struct Status {
     pub slot: u8,
     pub id: u8,
     /// `None` only for a reserved result-code pattern (kept visible rather
-    /// than dropped -- a rogue-frame symptom).
+    /// than dropped - a rogue-frame symptom).
     pub result: Option<ResultCode>,
     /// Device-level alarm (protocol sec 4.3 layer 3): the node's fault
     /// register is nonzero. Orthogonal to `result`.
@@ -51,7 +51,7 @@ pub struct Reply {
 }
 
 /// One collected TEL burst. `frames` are the CRC-clean `Stream` statuses in
-/// arrival order (payload byte 0 is the stream_seq -- a corrupt frame is
+/// arrival order (payload byte 0 is the stream_seq - a corrupt frame is
 /// dropped by the adapter and shows up as `garble` plus a seq gap).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamReply {
@@ -63,7 +63,7 @@ pub struct StreamReply {
     /// expired first.
     pub outcome: Outcome,
     pub tick: u32,
-    /// Engine-counted clean statuses (ack + frames) -- a cross-check
+    /// Engine-counted clean statuses (ack + frames) - a cross-check
     /// against record loss.
     pub statuses: u16,
     pub garble: u16,
@@ -332,8 +332,8 @@ impl<P: Pipe> Client<P> {
     }
 
     /// Stream-tagged exchange (TEL burst carrier): submit `inst`, then keep
-    /// collecting until the LAST-flagged frame or until `window` -- the
-    /// whole-burst allowance the adapter enforces -- expires (the reply then
+    /// collecting until the LAST-flagged frame or until `window` - the
+    /// whole-burst allowance the adapter enforces - expires (the reply then
     /// carries `Outcome::Timeout`). The pipe guard must exceed `window` for
     /// a burst that goes quiet mid-stream ([`Client::set_guard`]).
     pub async fn exchange_stream(
@@ -539,7 +539,7 @@ impl<P: Pipe> Client<P> {
         Ok(chain_digest(reply))
     }
 
-    /// Uniform GWRITE (silent unless a slice is missing -- completes at TX
+    /// Uniform GWRITE (silent unless a slice is missing - completes at TX
     /// end). `count` is the per-target data width; every pair must match it.
     pub async fn gwrite(
         &mut self,

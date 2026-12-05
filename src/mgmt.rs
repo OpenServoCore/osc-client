@@ -1,5 +1,5 @@
 //! MGMT choreographies: client policy over engine evidence (the walk and
-//! its verdicts are here -- the engine only ships
+//! its verdicts are here - the engine only ships
 //! WireEvidence). Register-touching halves (set_baud, cal_verify) name only
 //! the common block; SAVE has no client-side guard by design (the
 //! servo self-gates and answers `access`).
@@ -27,7 +27,7 @@ impl std::fmt::Debug for Uid {
 }
 
 /// LSB-first bit order, protocol sec 8.2: bit k of the UID stream is
-/// `uid[k/8] >> (k%8) & 1` -- the order the UART shifts onto the wire.
+/// `uid[k/8] >> (k%8) & 1` - the order the UART shifts onto the wire.
 fn bit(uid: &[u8; UID_LEN], k: u8) -> bool {
     uid[k as usize / 8] >> (k % 8) & 1 != 0
 }
@@ -135,7 +135,7 @@ pub async fn discover<P: Pipe>(c: &mut Client<P>) -> Result<Vec<Found>, Error> {
     // Roster-stability contract: two consecutive walks must agree. A walk
     // can only UNDERCOUNT (a parked fleet reads as silence; phantoms die at
     // the confirm probes), and the mute occasionally swallows subtrees
-    // mid-walk (fleet-measured ~1 walk in 6) -- agreement across walks is
+    // mid-walk (fleet-measured ~1 walk in 6) - agreement across walks is
     // what makes the roster trustworthy. The cap bounds a hostile bus; the
     // last walk returns regardless, and a caller who suspects more nodes
     // re-runs.
@@ -165,7 +165,7 @@ async fn walk<P: Pipe>(c: &mut Client<P>) -> Result<Vec<Found>, Error> {
             Verdict::Candidate(node) => {
                 // Confirm: the uid's own child must re-elect it and the
                 // sibling must be empty; anything else means the clean frame
-                // was superimposed twins -- descend normally.
+                // was superimposed twins - descend normally.
                 let b = bit(&node.uid.0, len);
                 let own = probe_settled(c, len + 1, &with_bit(&prefix, len, b)).await?;
                 let sib = probe_settled(c, len + 1, &with_bit(&prefix, len, !b)).await?;
@@ -205,7 +205,7 @@ async fn walk<P: Pipe>(c: &mut Client<P>) -> Result<Vec<Found>, Error> {
     Ok(found)
 }
 
-/// Whether anything answers a root ENUM probe at the current rate -- a
+/// Whether anything answers a root ENUM probe at the current rate - a
 /// collision counts: garble still means servos are present. Silence is
 /// re-probed settled (the walk's hardening) before trusting it.
 pub async fn bus_present<P: Pipe>(c: &mut Client<P>) -> Result<bool, Error> {
@@ -345,14 +345,14 @@ pub async fn set_baud<P: Pipe>(
             Ok(()) => {}
             // Indeterminate: the servo may have applied with the ack lost
             // (silicon-observed), and a retry at the old rate can only
-            // garble an applied switch -- the reunion sweep is the verdict.
+            // garble an applied switch - the reunion sweep is the verdict.
             Err(Error::Timeout { .. }) => {}
             Err(e) => return Err(e),
         }
     }
     c.host_baud(rate).await?;
     // Pacing: the write burst was cross-rate garble to every servo
-    // that already applied -- one settle of quiet lets parked resolvers
+    // that already applied - one settle of quiet lets parked resolvers
     // starve out before the sweep asks for proof of life.
     settle(c).await;
     ping_sweep(c, ids).await

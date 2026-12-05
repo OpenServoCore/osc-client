@@ -316,7 +316,7 @@ impl FakePipe {
         self.sim.link_reopen();
     }
 
-    /// Drain the wire frames recorded across every `send`'s sim run --
+    /// Drain the wire frames recorded across every `send`'s sim run -
     /// deterministic timing probes for injection tests.
     pub fn take_frames(&mut self) -> Vec<WireFrame> {
         std::mem::take(&mut self.frames)
@@ -351,7 +351,7 @@ impl Pipe for FakePipe {
         if out.is_empty() {
             // Every send resolves its records synchronously (sim time), so
             // an empty recv means the client awaits something that will
-            // never come -- fail fast instead of pending into the guard.
+            // never come - fail fast instead of pending into the guard.
             return Err(PipeError::Io("fake adapter has nothing to deliver".into()));
         }
         Ok(out)

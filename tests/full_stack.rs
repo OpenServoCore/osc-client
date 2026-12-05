@@ -1647,7 +1647,8 @@ fn virgin_servo_commit_sequence_reads_unsaved_until_save() {
 
 // --- position table ---
 
-/// The mg90-a table on the 2S session, built against stops 209/3849.
+/// The mg90-a table. It is fitted from a bench capture and built against
+/// stops 209/3849.
 const MG90_A_IMAGE: &str = include_str!("../testdata/lut/pos-lut-mg90-a-grid.json");
 
 fn mg90_a() -> [i16; INTERVALS] {
@@ -1820,7 +1821,7 @@ fn lut_recommit_judges_the_live_table_against_the_new_stops() {
 }
 
 /// The park mechanism itself is pinned in osc-integration's `cross_baud`
-/// suite -- the link-mode rig cannot hold a parked resolver across
+/// suite - the link-mode rig cannot hold a parked resolver across
 /// commands (every exchange drains the sim queue = unbounded quiet), so
 /// this level pins the paced choreography only.
 #[test]
@@ -1841,7 +1842,7 @@ fn cal_verify_traces_every_train() {
     assert_eq!(traces.len(), 1);
     assert_eq!(traces[0].id, Id::new(5));
     assert_eq!(traces[0].trims.len(), 3);
-    // Sim clocks don't drift, so the applied total never moves -- the
+    // Sim clocks don't drift, so the applied total never moves - the
     // convergence verdict is what silicon exercises.
     assert!(traces[0].converged());
 }
@@ -1899,7 +1900,7 @@ fn cycle_step_rejects_a_malformed_payload_batch() {
 fn cycle_profile_telemetry_streams_the_slot() {
     let mut c = fleet(&[5]);
     let ids = vec![Id::new(5)];
-    // Slot 0: the 4-byte goal echo plus the alarm/status pair -- scattered
+    // Slot 0: the 4-byte goal echo plus the alarm/status pair - scattered
     // registers one slot byte fetches per step.
     let words = [
         span_word(GOAL_VELOCITY, 4),
@@ -1942,7 +1943,7 @@ mod wire {
     fn wire_send_releases_and_reports_tick() {
         let mut c = fleet(&[5]);
         // A CRC-broken ping: rings at the servo, dies at its verdict, draws no
-        // reply -- raw means raw, the engine never validated it.
+        // reply - raw means raw, the engine never validated it.
         let t1 = c.wire_send(&[0x01, 0x03, 0x10, 0xFF, 0xFF]).expect("send");
         let t2 = c.wire_send(&[0x55, 0xAA]).expect("send again");
         assert!(t2 > t1, "release ticks advance with sim time");
@@ -2002,7 +2003,7 @@ mod wire {
     #[test]
     fn empty_wire_send_is_rejected_by_the_adapter() {
         let mut c = fleet(&[5]);
-        // A bare break never raises TC, so the engine refuses to wedge on it --
+        // A bare break never raises TC, so the engine refuses to wedge on it -
         // pinned here as the round-trip ERROR path.
         let err = c.wire_send(&[]).unwrap_err();
         assert_eq!(
