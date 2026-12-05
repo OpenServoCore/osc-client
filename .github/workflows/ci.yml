@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-test:
+    name: build + test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (nightly + clippy + rustfmt + wasm)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+      - name: cargo clippy (fake-adapter)
+        run: cargo clippy --tests --no-default-features --features fake-adapter -- -D warnings
+      - name: cargo clippy (nusb)
+        run: cargo clippy --tests -- -D warnings
+      - name: cargo test (full stack over the fake adapter)
+        run: cargo test --no-default-features --features fake-adapter
+      - name: cargo clippy (fake-adapter + bench)
+        run: cargo clippy --tests --no-default-features --features fake-adapter,bench -- -D warnings
+      - name: cargo test (full stack, wire instrument)
+        run: cargo test --no-default-features --features fake-adapter,bench
+      - name: cargo build (nusb backend)
+        run: cargo build
+      - name: cargo check (wasm32, no default features)
+        run: cargo check --target wasm32-unknown-unknown --no-default-features
+      - name: cargo clippy (wasm32, no default features)
+        run: cargo clippy --target wasm32-unknown-unknown --no-default-features -- -D warnings
+      - name: cargo check (wasm32, webusb backend)
+        run: cargo check --target wasm32-unknown-unknown --no-default-features --features webusb
+      - name: cargo clippy (wasm32, webusb backend)
+        run: cargo clippy --target wasm32-unknown-unknown --no-default-features --features webusb -- -D warnings
+      - name: cargo clippy (osc-client-web, wasm32)
+        run: cargo clippy --target wasm32-unknown-unknown -p osc-client-web -- -D warnings
+      - name: cargo test (osc-client-web helpers, native)
+        run: cargo test -p osc-client-web
+      # A pinned release tarball: the wasm-pack action's "latest" is an
+      # unauthenticated API lookup that falls back to v0.9.1 (binaryen
+      # version_78, MVP-only wasm-opt) when rate-limited, and its install
+      # renames across filesystems, which the runner image refuses (EXDEV).
+      - name: Install wasm-pack
+        run: |
+          curl -sSfL https://github.com/rustwasm/wasm-pack/releases/download/v0.15.0/wasm-pack-v0.15.0-x86_64-unknown-linux-musl.tar.gz | tar xz -C "$RUNNER_TEMP"
+          install -m 755 "$RUNNER_TEMP/wasm-pack-v0.15.0-x86_64-unknown-linux-musl/wasm-pack" "$HOME/.cargo/bin/wasm-pack"
+          wasm-pack --version
+      - name: wasm-pack build (osc-client-web, generated .d.ts must build)
+        working-directory: web
+        run: wasm-pack build --target web --out-dir pkg
