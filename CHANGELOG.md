@@ -6,7 +6,7 @@ The first release.
 
 - `Client`, the async client over a `pipe::Pipe`, and `blocking::Client`, which wraps every call for synchronous programs. The client sends one request at a time, and a guard of 2 seconds by default (`DEFAULT_GUARD`) catches a dead adapter.
 - `session`: the record framing of the adapter link in both directions.
-- The osc-native calls: ping, read, write (also held and with no reply), the group reads and writes, COMMIT, profile reads and the raw exchange.
+- The OSC protocol calls: ping, read, write (also held and with no reply), the group reads and writes, COMMIT, profile reads and the raw exchange.
 - `mgmt`: discovery by UID, ASSIGN, the bus rate search, the fleet baud change, the rescue sweep, CAL with its readback, SAVE, REBOOT and FACTORY.
 - `boot`: the tinyboot commands over the adapter, and the firmware install of an image on a fleet.
 - `common`: the identity and health views of the common register blocks, and the table layout check, which answers `Error::Layout` for a servo of another layout.

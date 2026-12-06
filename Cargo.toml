@@ -6,7 +6,7 @@ members  = ["web"]
 name    = "osc-client"
 version = "0.1.0"
 edition = "2024"
-description = "Host-side client for the osc-native bus: transport-generic session over the adapter link pipe, typed command surface, MGMT choreographies."
+description = "Host-side client for the OSC bus: transport-generic session over the adapter link pipe, typed command surface, MGMT choreographies."
 
 [features]
 default = ["nusb"]
