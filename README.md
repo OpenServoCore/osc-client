@@ -13,7 +13,7 @@ The osc-adapter is a USB device that owns the servo bus and keeps every timing r
 - One async client, with a blocking wrapper over it for synchronous programs.
 - Runs on the desktop through [nusb](https://crates.io/crates/nusb) (pure Rust, no libusb) and in the browser through WebUSB.
 - A simulated adapter and servo fleet, so a program and its tests run with no hardware.
-- `web/` builds the npm package `@openservocore/client`, with TypeScript declarations, for browser apps.
+- [osc-client-web](https://github.com/OpenServoCore/osc-client-web) builds the npm package `@openservocore/client`, with TypeScript declarations, for browser apps.
 
 ## Getting started
 
@@ -48,14 +48,7 @@ The `examples/` folder has four programs that run against real servos. `cargo ru
 
 ### In the browser
 
-`web/` holds `osc-client-web`. That crate has the wasm bindings. The npm package `@openservocore/client` is built from it with [wasm-pack](https://github.com/rustwasm/wasm-pack):
-
-```sh
-cd web
-wasm-pack build --target web --out-dir pkg
-```
-
-The package exports `requestDevice` and `OscClient`. `OscClient.fake(ids)` opens a simulated fleet in place of a device. The [osc-web](https://github.com/OpenServoCore/osc-web) app is built on this package.
+The wasm bindings are in [osc-client-web](https://github.com/OpenServoCore/osc-client-web), which builds the npm package `@openservocore/client`. The package exports `requestDevice` and `OscClient`. `OscClient.fake(ids)` opens a simulated fleet in place of a device. The [osc-web](https://github.com/OpenServoCore/osc-web) app is built on this package.
 
 ## Feature flags
 
@@ -67,8 +60,6 @@ The package exports `requestDevice` and `OscClient`. `OscClient.fake(ids)` opens
 | `webusb` | no | The browser backend, `osc_client::webusb`. It builds only for `wasm32`. |
 | `fake-adapter` | no | `osc_client::fake`: an adapter and servo fleet simulated in the process, for tests with no hardware. It pulls in the servo firmware core and its simulator. |
 | `bench` | no | `osc_client::wire`: the adapter's wire instrument (raw transmit and edge capture). The adapter image must have its own `bench` feature. |
-
-`osc-client-web` has one feature, `fake`, on by default. It builds `OscClient.fake` into the package.
 
 ## Concepts
 
@@ -95,9 +86,8 @@ The package exports `requestDevice` and `OscClient`. `OscClient.fake(ids)` opens
 There is no separate contributing guide. CI runs these checks on every pull request, with nightly Rust and the `wasm32-unknown-unknown` target:
 
 - `cargo fmt --all -- --check`.
-- `cargo clippy` with `-D warnings` for each backend, for the fake adapter with and without `bench`, and for `osc-client-web` on `wasm32`.
-- The tests over the fake adapter, which need no hardware: `cargo test --no-default-features --features fake-adapter`, the same with `fake-adapter,bench`, and `cargo test -p osc-client-web`.
-- `wasm-pack build --target web --out-dir pkg` in `web/`.
+- `cargo clippy` with `-D warnings` for each backend, and for the fake adapter with and without `bench`.
+- The tests over the fake adapter, which need no hardware: `cargo test --no-default-features --features fake-adapter`, and the same with `fake-adapter,bench`.
 
 ## License
 
