@@ -23,7 +23,7 @@ bench = ["osc-integration?/bench"]
 futures-lite  = "2"
 futures-timer = "3"
 nusb          = { version = "0.1", optional = true }
-osc-adapter-link = { git = "https://github.com/OpenServoCore/osc-host-ch32", branch = "main" }
+osc-adapter-link = { git = "https://github.com/OpenServoCore/osc-adapter-link", branch = "main" }
 osc-protocol  = "0.1"
 osc-servo-abi = { git = "https://github.com/OpenServoCore/osc-servo-abi", branch = "main" }
 osc-integration = { git = "https://github.com/OpenServoCore/osc-integration", branch = "main", optional = true }
@@ -34,8 +34,9 @@ tinyboot-protocol = "0.5.1"
 
 [dev-dependencies]
 # The fake adapter's own sizes, which its INFO reports.
-osc-host       = { git = "https://github.com/OpenServoCore/osc-host-ch32", branch = "main" }
-osc-servo-core = { git = "https://github.com/OpenServoCore/osc-servo-core", branch = "main" }
+osc-adapter-core   = { git = "https://github.com/OpenServoCore/osc-adapter-core", branch = "main" }
+osc-bus-controller = { git = "https://github.com/OpenServoCore/osc-bus-controller", branch = "main" }
+osc-servo-core     = { git = "https://github.com/OpenServoCore/osc-servo-core", branch = "main" }
 
 # The guard timer has no thread to fall back on in a browser.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
