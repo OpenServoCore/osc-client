@@ -467,7 +467,7 @@ impl From<osc_protocol::tel::StreamFrame<'_>> for TelStreamFrame {
             seq: f.seq,
             last: f.last,
             tick: f.tick,
-            rows: serde_bytes::ByteBuf::from(f.rows().flatten().copied().collect::<Vec<u8>>()),
+            rows: serde_bytes::ByteBuf::from(f.rows().flat_map(|r| r.bytes()).collect::<Vec<u8>>()),
         }
     }
 }

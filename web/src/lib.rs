@@ -160,7 +160,7 @@ pub fn tel_stream_frame(
     payload: &[u8],
 ) -> Result<Option<Ts<TelStreamFrame>>, JsError> {
     Ok(
-        osc_protocol::tel::StreamFrame::parse(payload, row_bytes as usize)
+        osc_protocol::tel::StreamFrame::parse(payload.into(), row_bytes as usize)
             .ok()
             .map(|f| TelStreamFrame::from(f).into_ts())
             .transpose()?,
@@ -175,10 +175,10 @@ mod tests {
     fn tel_stream_frames_split_head_and_rows() {
         use osc_protocol::tel::StreamFrame;
         let p = [3, 1, 0x10, 0x00, 0x00, 0x01, 0x01, 0x01];
-        let f = TelStreamFrame::from(StreamFrame::parse(&p, 2).unwrap());
+        let f = TelStreamFrame::from(StreamFrame::parse(p[..].into(), 2).unwrap());
         assert_eq!((f.seq, f.last, f.tick), (3, true, 16));
         assert_eq!(f.rows.as_slice(), [0x00, 0x01, 0x01, 0x01]);
-        assert!(StreamFrame::parse(&p[..6], 4).is_err());
+        assert!(StreamFrame::parse(p[..6].into(), 4).is_err());
     }
 
     /// A row's columns: the fields wholly inside a chunk, at their row
