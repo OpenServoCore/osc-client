@@ -260,11 +260,9 @@
     0,
     0
   ],
-  "dataset": "mg90-a__2s",
   "rungs": 99,
   "covered": [
     542,
     3520
-  ],
-  "source": "notebooks/09-pot-linearization.ipynb, route 1 (ripple), 2S session 15-50% rungs and 2S ends 15-20% rungs, both directions, knots on the stretch >= 20 rungs cross"
+  ]
 }
