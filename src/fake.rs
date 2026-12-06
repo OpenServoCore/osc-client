@@ -1,6 +1,6 @@
-//! The fake adapter: the production LinkServer + HostBus over the DES sim
-//! with production servo stacks, behind the [`Pipe`] trait. Full-stack CI
-//! with no hardware; time is sim time, so every engine window resolves
+//! The fake adapter: the production LinkServer + BusController over the DES
+//! sim with production servo stacks, behind the [`Pipe`] trait. Full-stack
+//! CI with no hardware; time is sim time, so every engine window resolves
 //! instantly and deterministically.
 
 use osc_adapter_link::record::OSC_EXCHANGE;

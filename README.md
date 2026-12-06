@@ -17,7 +17,7 @@ The osc-adapter is a USB device that owns the servo bus and keeps every timing r
 
 ## Getting started
 
-The library needs an osc-adapter on a USB port. The osc-adapter is a WCH-LinkE that runs the [osc-host-ch32](https://github.com/OpenServoCore/osc-host-ch32) firmware. CI builds and tests the library with nightly Rust. The `fake-adapter` feature needs nightly, because it builds the core of the servo firmware.
+The library needs an osc-adapter on a USB port. The osc-adapter is a WCH-LinkE that runs the [osc-adapter-ch32](https://github.com/OpenServoCore/osc-adapter-ch32) firmware. CI builds and tests the library with nightly Rust. The `fake-adapter` feature needs nightly, because it builds the core of the servo firmware.
 
 ```toml
 [dependencies]
@@ -86,7 +86,7 @@ The package exports `requestDevice` and `OscClient`. `OscClient.fake(ids)` opens
 
 - API documentation: `cargo doc --open`.
 - [The OSC protocol specification](https://github.com/OpenServoCore/osc-protocol/blob/main/docs/specification.md): the frames, the instructions, the management plane and the timing rules.
-- [The adapter link specification](https://github.com/OpenServoCore/osc-host-ch32/blob/main/docs/osc-adapter-link.md): sessions and records between the host and the osc-adapter.
+- [The adapter link specification](https://github.com/OpenServoCore/osc-adapter-link/blob/main/docs/osc-adapter-link.md): sessions and records between the host and the osc-adapter.
 - [Descriptors](https://github.com/OpenServoCore/osc-servo-abi/blob/main/docs/descriptors.md): what a descriptor file holds.
 - [osc-bus](https://github.com/OpenServoCore/osc-bus): a command line tool built on this library. It is a full example of the use of the library.
 

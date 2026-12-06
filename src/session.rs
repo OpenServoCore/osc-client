@@ -126,7 +126,7 @@ impl Session {
                 self.request(out, rec::OSC_EXCHANGE, &body)
             }
             Command::Rescue => self.request(out, rec::OSC_RESCUE, &[]),
-            Command::HostBaud { bps } => self.encode_set_bus(out, BusMode::Osc, *bps),
+            Command::BusBaud { bps } => self.encode_set_bus(out, BusMode::Osc, *bps),
             Command::SetResponseDeadline { us } => {
                 self.request(out, rec::OSC_DEADLINE, &us.to_le_bytes())
             }
@@ -245,7 +245,7 @@ fn decode(r: &[u8]) -> Result<Record, LinkError> {
 }
 
 // Re-exported so callers can name the submit vocabulary without a direct
-// osc-host dep.
+// osc-bus-controller dep.
 pub use osc_adapter_link::request::Command as EngineCommand;
 
 #[cfg(test)]
@@ -336,7 +336,7 @@ mod tests {
         let a = s.encode_get_info(&mut out);
         let b = s.encode_submit(
             &mut out,
-            &Command::HostBaud {
+            &Command::BusBaud {
                 bps: BaudRate::B2000000.as_hz(),
             },
         );
