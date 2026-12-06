@@ -5,7 +5,7 @@
 
 osc-client is a Rust library for host programs that drive a bus of [OpenServoCore](https://github.com/OpenServoCore) servos through an osc-adapter.
 
-The osc-adapter is a USB device that owns the servo bus and keeps every timing rule of the osc-native protocol. A program on the computer still has to open a session to the adapter, build valid requests, read the replies back and run the jobs that take many steps. osc-client does this work and gives the program typed calls for it.
+The osc-adapter is a USB device that owns the servo bus and keeps every timing rule of the OSC protocol. A program on the computer still has to open a session to the adapter, build valid requests, read the replies back and run the jobs that take many steps. osc-client does this work and gives the program typed calls for it.
 
 ## Highlights
 
@@ -85,7 +85,7 @@ The package exports `requestDevice` and `OscClient`. `OscClient.fake(ids)` opens
 ## Further reading
 
 - API documentation: `cargo doc --open`.
-- [The osc-native protocol specification](https://github.com/OpenServoCore/osc-protocol/blob/main/docs/specification.md): the frames, the instructions, the management plane and the timing rules.
+- [The OSC protocol specification](https://github.com/OpenServoCore/osc-protocol/blob/main/docs/specification.md): the frames, the instructions, the management plane and the timing rules.
 - [The adapter link specification](https://github.com/OpenServoCore/osc-host-ch32/blob/main/docs/osc-adapter-link.md): sessions and records between the host and the osc-adapter.
 - [Descriptors](https://github.com/OpenServoCore/osc-servo-abi/blob/main/docs/descriptors.md): what a descriptor file holds.
 - [osc-bus](https://github.com/OpenServoCore/osc-bus): a command line tool built on this library. It is a full example of the use of the library.
