@@ -403,7 +403,7 @@ fn discover_sweeps_every_rate_past_the_one_that_answers() {
         BaudRate::B2000000,
         BaudRate::B3000000,
     ] {
-        c.host_baud(rate).expect("host baud");
+        c.bus_baud(rate).expect("bus baud");
         seen.push((rate, c.discover().expect("discover")));
     }
     let found = Found {
@@ -1160,7 +1160,7 @@ fn apps_finds_each_app_at_its_own_rate() {
     let mut c = fleet(&[1, 2]);
     let roster = c.set_baud(&[Id::new(2)], BaudRate::B3000000);
     assert!(roster.expect("migrate").iter().all(|&(_, alive)| alive));
-    c.host_baud(BaudRate::B1000000).expect("host baud");
+    c.bus_baud(BaudRate::B1000000).expect("bus baud");
     let found = |c: &mut Client<FakePipe>, i: usize| Found {
         uid: Uid(c.pipe_mut().sim_mut().servo_uid(i)),
         id: Id::new(i as u8 + 1),
@@ -2368,9 +2368,10 @@ fn tel_stream_garble_never_swallows_the_next_frame() {
 /// at each byte of the second-to-last frame, every row width and length.
 #[test]
 fn tel_stream_garble_never_holds_last_to_the_window() {
-    // LAST's own wire end, its last byte's stop sample, plus the host's
-    // mark lag at budget: the terminal surfaces on that byte's event.
-    let slack_us = osc_integration::sim::HOST_MARK_LAG_US + 1;
+    // LAST's own wire end, its last byte's stop sample, plus the bus
+    // controller's mark lag at budget: the terminal surfaces on that
+    // byte's event.
+    let slack_us = osc_integration::sim::BUS_MARK_LAG_US + 1;
     for chunks in row_widths() {
         for count in [40u16, 48] {
             let (at, end, bytes, tpu) = tel_frame_span(chunks, count, 1);

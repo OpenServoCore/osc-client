@@ -216,8 +216,8 @@ pub async fn bus_present<P: Pipe>(c: &mut Client<P>) -> Result<bool, Error> {
 }
 
 /// Find the bus rate by ENUM probe: the 1M protocol default first, then the
-/// remaining rates ascending. Leaves the host at the found rate (at the last
-/// probed rate when nothing answered).
+/// remaining rates ascending. Leaves the bus controller at the found rate (at
+/// the last probed rate when nothing answered).
 pub async fn find_bus_baud<P: Pipe>(c: &mut Client<P>) -> Result<Option<BaudRate>, Error> {
     const ORDER: [BaudRate; 4] = [
         BaudRate::B1000000,
@@ -226,7 +226,7 @@ pub async fn find_bus_baud<P: Pipe>(c: &mut Client<P>) -> Result<Option<BaudRate
         BaudRate::B3000000,
     ];
     for rate in ORDER {
-        c.host_baud(rate).await?;
+        c.bus_baud(rate).await?;
         if bus_present(c).await? {
             return Ok(Some(rate));
         }
@@ -322,7 +322,7 @@ pub async fn rescue_sweep<P: Pipe>(
 
 /// Fleet baud migration, servo-first: every target acks
 /// the register write at the old rate and applies it deferred, then the
-/// host follows, then the ping sweep reports the reunion.
+/// bus controller follows, then the ping sweep reports the reunion.
 pub async fn set_baud<P: Pipe>(
     c: &mut Client<P>,
     ids: &[Id],
@@ -350,7 +350,7 @@ pub async fn set_baud<P: Pipe>(
             Err(e) => return Err(e),
         }
     }
-    c.host_baud(rate).await?;
+    c.bus_baud(rate).await?;
     // Pacing: the write burst was cross-rate garble to every servo
     // that already applied - one settle of quiet lets parked resolvers
     // starve out before the sweep asks for proof of life.

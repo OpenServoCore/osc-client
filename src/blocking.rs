@@ -127,8 +127,8 @@ impl<P: Pipe> Client<P> {
         block_on(self.0.rescue())
     }
 
-    pub fn host_baud(&mut self, rate: BaudRate) -> Result<(), Error> {
-        block_on(self.0.host_baud(rate))
+    pub fn bus_baud(&mut self, rate: BaudRate) -> Result<(), Error> {
+        block_on(self.0.bus_baud(rate))
     }
 
     pub fn set_bus(&mut self, mode: BusMode, bps: u32) -> Result<(), Error> {

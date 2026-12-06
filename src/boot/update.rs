@@ -139,7 +139,7 @@ pub async fn apps<P: Pipe>(c: &mut Client<P>) -> Result<Vec<(BaudRate, Found)>, 
 
 async fn sweep<P: Pipe>(c: &mut Client<P>, out: &mut Vec<(BaudRate, Found)>) -> Result<(), Error> {
     for rate in sweep_rates() {
-        c.host_baud(rate).await?;
+        c.bus_baud(rate).await?;
         if mgmt::bus_present(c).await? {
             out.extend(mgmt::discover(c).await?.into_iter().map(|f| (rate, f)));
         }

@@ -116,9 +116,9 @@ impl<P: Pipe> Client<P> {
         self.await_release(&out, tag).await
     }
 
-    /// Arbitrary host UART rate, raw bps: off-catalog divisors allowed
-    /// (the trim suite's host-detune probe). Catalog rate changes belong
-    /// to [`Client::host_baud`].
+    /// Arbitrary bus controller UART rate, raw bps: off-catalog divisors
+    /// allowed (the trim suite's host-detune probe). Catalog rate changes
+    /// belong to [`Client::bus_baud`].
     pub async fn wire_baud(&mut self, bps: u32) -> Result<(), Error> {
         let mut out = Vec::new();
         let tag = self.session.encode_wire_baud(&mut out, bps);
