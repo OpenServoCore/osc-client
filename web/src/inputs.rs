@@ -1,14 +1,14 @@
-//! The identification's inputs from a page, through osc-ident-inputs so the
+//! The identification's inputs from a page, through osc-ident-config so the
 //! web gives the CLI's messages and values: check a servo profile or a
 //! tuning policy, read a file of any version as version 1, and preview what
 //! a policy resolves to with a profile before any run. JS parses the JSON;
 //! the values cross through serde-wasm-bindgen, so serde_json stays out of
 //! the module.
 
-use osc_ident_inputs::migrate::{ThermalV0, heat_of, slug};
-use osc_ident_inputs::profile::FieldSource;
-use osc_ident_inputs::read::{self, Probe};
-use osc_ident_inputs::{
+use osc_ident_config::migrate::{ThermalV0, heat_of, slug};
+use osc_ident_config::profile::FieldSource;
+use osc_ident_config::read::{self, Probe};
+use osc_ident_config::{
     BoardFacts, Policy, Report, ServoProfile, TuningPolicy, resolve, upgrade_with,
 };
 use serde::Serialize;
@@ -194,7 +194,7 @@ pub fn resolve_preview(
 /// Why the run cannot go while the profile states no heat model.
 #[wasm_bindgen(js_name = noHeatModel)]
 pub fn no_heat_model() -> String {
-    osc_ident_inputs::no_heat_model()
+    osc_ident_config::no_heat_model()
 }
 
 /// A profile file's parsed JSON, and a policy's beside it, at version 1:
@@ -230,7 +230,7 @@ pub fn migrate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use osc_ident_inputs::resolve::{Form, Value};
+    use osc_ident_config::resolve::{Form, Value};
 
     const PROFILE: &str = include_str!("../../testdata/mg90-d/profile.json");
     const POLICY: &str = include_str!("../../testdata/mg90-d/policy-of-record.json");
@@ -262,7 +262,7 @@ mod tests {
         )
     }
 
-    fn line<'a>(p: &'a Preview, field: &str) -> &'a osc_ident_inputs::resolve::Line {
+    fn line<'a>(p: &'a Preview, field: &str) -> &'a osc_ident_config::resolve::Line {
         let found = p.report.fields.iter().find(|l| l.field == field);
         found.unwrap_or_else(|| panic!("{field}"))
     }
@@ -564,8 +564,8 @@ mod tests {
         );
 
         // the policy page's shares give the same values
-        policy.motion.move_speed = Some(osc_ident_inputs::tuning::MoveSpeed::ShareOfCeiling(0.5));
-        policy.motion.speed_up = Some(osc_ident_inputs::tuning::SpeedUp::S(0.05));
+        policy.motion.move_speed = Some(osc_ident_config::tuning::MoveSpeed::ShareOfCeiling(0.5));
+        policy.motion.speed_up = Some(osc_ident_config::tuning::SpeedUp::S(0.05));
         let p = preview(&profile, &policy, R_OHM, Some(&board)).expect("resolves");
         assert_eq!(p.values.velocity_limit_deg_s, Some(200.0));
         assert_eq!(p.values.accel_limit_deg_s2, Some(4000.0));

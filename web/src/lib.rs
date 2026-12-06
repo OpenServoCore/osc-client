@@ -10,7 +10,7 @@
 //! shipped package carries it; each servo's UID is derived from its id, so
 //! the same roster always discovers the same UIDs.
 //!
-//! The identification's inputs (`inputs`) are osc-ident-inputs' own types
+//! The identification's inputs (`inputs`) are osc-ident-config's own types
 //! and rules: `validateProfile`, `validatePolicy`, `resolvePreview` and
 //! `migrate` give the CLI's messages and values.
 
