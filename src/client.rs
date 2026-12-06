@@ -587,16 +587,17 @@ impl<P: Pipe> Client<P> {
         Ok(())
     }
 
-    /// Rescue pulse; the host UART lands at 0.5M with the rescued fleet.
+    /// Rescue pulse; the bus controller's UART lands at 0.5M with the rescued
+    /// fleet.
     pub async fn rescue(&mut self) -> Result<(), Error> {
         self.run_exchange(Command::Rescue).await?;
         self.info.bps = BaudRate::RESCUE.as_hz();
         Ok(())
     }
 
-    /// Host-side UART rate only (SET_BUS in osc mode); servo-first
+    /// The bus controller's UART rate only (SET_BUS in osc mode); servo-first
     /// ordering is [`crate::mgmt::set_baud`]'s job.
-    pub async fn host_baud(&mut self, rate: BaudRate) -> Result<(), Error> {
+    pub async fn bus_baud(&mut self, rate: BaudRate) -> Result<(), Error> {
         self.set_bus(BusMode::Osc, rate.as_hz()).await
     }
 

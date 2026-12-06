@@ -187,7 +187,7 @@ pub struct FakePipe {
 impl FakePipe {
     pub fn new(rate: BaudRate, servo_ids: &[u8]) -> Self {
         let mut sim = Sim::new(rate);
-        sim.attach_host();
+        sim.attach_bus_controller();
         sim.attach_link();
         for &id in servo_ids {
             // One store per servo, leaked: the sim wants `&'static`, and a

@@ -43,8 +43,8 @@ fn report(tag: &str, dead: &[(Id, Option<Duration>)]) {
     }
 }
 
-/// Write baud registers in the given order, switch the host, stamp t0.
-/// A timed-out baud write is INDETERMINATE (the servo may have applied it
+/// Write baud registers in the given order, switch the bus controller, stamp
+/// t0. A timed-out baud write is INDETERMINATE (the servo may have applied it
 /// with the ack lost - silicon-observed); never retry, let the reunion
 /// sweep at the new rate decide.
 fn migrate(c: &mut Client<NusbPipe>, order: &[Id], rate: BaudRate) -> Result<Instant, Error> {
@@ -61,7 +61,7 @@ fn migrate(c: &mut Client<NusbPipe>, order: &[Id], rate: BaudRate) -> Result<Ins
             Err(e) => return Err(e),
         }
     }
-    c.host_baud(rate)?;
+    c.bus_baud(rate)?;
     Ok(Instant::now())
 }
 
@@ -162,7 +162,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &[BaudRate::B1000000.as_idx()],
                 )?;
             }
-            c.host_baud(BaudRate::B1000000)?;
+            c.bus_baud(BaudRate::B1000000)?;
             let t0 = Instant::now();
             report("1M", &wait_reunion(&mut c, &ids, t0, CAP)?);
         }
