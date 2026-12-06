@@ -15,4 +15,4 @@ The first release.
 - `cyclic`: `Cycle`, the hot loop of held group writes, one COMMIT and a telemetry group read.
 - `Error`, with the pipe, link, timeout, servo, tinyboot, descriptor, position table, install and layout cases.
 - Features `nusb` (default), `webusb`, `fake-adapter` and `bench`.
-- `osc-client-web`: the wasm bindings with TypeScript declarations, built as the npm package `@openservocore/client`. Its `fake` feature, on by default, builds in `OscClient.fake`. It also exports the input checks of osc-ident-inputs (`validateProfile`, `validatePolicy`, `resolvePreview` and `migrate`).
+- `osc-client-web`: the wasm bindings with TypeScript declarations, built as the npm package `@openservocore/client`. Its `fake` feature, on by default, builds in `OscClient.fake`. It also exports the input checks of osc-ident-config (`validateProfile`, `validatePolicy`, `resolvePreview` and `migrate`).
