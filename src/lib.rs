@@ -24,6 +24,8 @@ mod in_queue;
 pub mod mgmt;
 pub mod pipe;
 pub mod pos_lut;
+#[cfg(test)]
+mod scripted;
 pub mod session;
 pub mod store_state;
 #[cfg(feature = "bench")]

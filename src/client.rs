@@ -140,6 +140,9 @@ pub struct Client<P: Pipe> {
     pub(crate) anchor: crate::wire::EdgeAnchor,
     info: LinkInfo,
     guard: Duration,
+    /// A request sent whose terminal record was never read: its future was
+    /// dropped after the send. The next request reads its records off first.
+    outstanding: Option<Tag>,
     resend: bool,
     resent: u32,
     /// Each id's packed firmware version as its last PING or identity read
@@ -170,6 +173,7 @@ impl<P: Pipe> Client<P> {
                 ..Default::default()
             },
             guard: DEFAULT_GUARD,
+            outstanding: None,
             resend: false,
             resent: 0,
             versions: BTreeMap::new(),
@@ -253,18 +257,22 @@ impl<P: Pipe> Client<P> {
         out: &[u8],
         tag: Tag,
     ) -> Result<(Vec<(u8, Vec<u8>)>, Vec<u8>), Error> {
+        self.read_off_outstanding().await?;
         self.pipe.send(out).await?;
+        self.outstanding = Some(tag);
         let mut frames = Vec::new();
         loop {
             match self.next_record().await? {
                 Record::Frame { seq, slot, bytes } if seq == tag.seq => frames.push((slot, bytes)),
                 Record::Done { seq, kind, result } if seq == tag.seq && kind == tag.kind => {
+                    self.outstanding = None;
                     return Ok((frames, result));
                 }
                 Record::Error { seq, kind, code }
                     if (seq, kind) == (tag.seq, tag.kind)
                         || (seq, kind) == (rec::SEQ_NONE, rec::KIND_NONE) =>
                 {
+                    self.outstanding = None;
                     return Err(Error::Link(LinkError::Rejected(RejectReason::from_byte(
                         code,
                     ))));
@@ -272,6 +280,22 @@ impl<P: Pipe> Client<P> {
                 other => return Err(desync(&format!("a response to {tag:?}"), &other)),
             }
         }
+    }
+
+    /// Discard the records of a request dropped after its send, up to and
+    /// including its DONE or ERROR.
+    async fn read_off_outstanding(&mut self) -> Result<(), Error> {
+        while let Some(tag) = self.outstanding {
+            match self.next_record().await? {
+                Record::Frame { seq, .. } if seq == tag.seq => {}
+                Record::Done { seq, .. } if seq == tag.seq => self.outstanding = None,
+                Record::Error { seq, .. } if seq == tag.seq || seq == rec::SEQ_NONE => {
+                    self.outstanding = None
+                }
+                other => return Err(desync(&format!("the rest of {tag:?}"), &other)),
+            }
+        }
+        Ok(())
     }
 
     /// [`Self::request`] for a kind that streams no FRAMEs.
@@ -741,7 +765,28 @@ pub(crate) fn desync_msg(msg: String) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
+    use std::task::{Context, Waker};
+
+    use futures_lite::future::block_on;
+
     use super::*;
+    use crate::scripted::Scripted;
+
+    #[test]
+    fn a_call_dropped_after_its_send_costs_the_next_calls_nothing() {
+        let mut c = block_on(Client::connect(Scripted::new())).unwrap();
+        c.pipe_mut().pend_once = true;
+        {
+            let mut f = pin!(c.set_bus(BusMode::Osc, 1_000_000));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(f.as_mut().poll(&mut cx).is_pending());
+        }
+        for _ in 0..5 {
+            assert_eq!(block_on(c.set_bus(BusMode::Osc, 2_000_000)), Ok(()));
+        }
+        assert_eq!(c.pipe_mut().replies_left(), 0);
+    }
 
     #[test]
     fn tb_frame_parses_the_link_body() {
