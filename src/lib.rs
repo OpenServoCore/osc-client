@@ -1,6 +1,6 @@
 //! osc-client - the host-side client for the OSC bus.
-//! It is transport-generic. An async [`Client`] drives the adapter's
-//! record pipe over any [`pipe::Pipe`]; [`blocking`] wraps it for
+//! It is transport-generic. An async [`Client`] speaks the OSC adapter
+//! protocol ([`protocol`]) over any [`pipe::Pipe`]; [`blocking`] wraps it for
 //! synchronous callers. Register access is raw addr+len; protocol-normative
 //! common registers arrive as osc-servo-abi consts, per-model names through
 //! a [`descriptor`] the caller supplies (none is compiled in).
@@ -28,7 +28,7 @@ pub mod pos_lut;
 mod scripted;
 pub mod session;
 pub mod store_state;
-#[cfg(feature = "bench")]
+#[cfg(feature = "instrument")]
 pub mod wire;
 
 #[cfg(feature = "fake-adapter")]
@@ -40,12 +40,13 @@ pub mod webusb;
 
 pub use client::{
     Chain, Client, DEFAULT_GUARD, Ping, Reply, Status, StreamReply, TbFrame, TbReply,
-    layout_matches,
+    enter_bootloader, layout_matches,
 };
-pub use error::{Error, LinkError, RejectReason};
-pub use session::BusMode;
+pub use error::{Error, LinkError};
+pub use session::AdapterInfo;
 
-pub use osc_adapter_link::record;
-pub use osc_adapter_link::request::{Outcome, TbExpect};
+/// The OSC adapter protocol's records, codes and results.
+pub use osc_adapter_protocol as protocol;
+pub use osc_adapter_protocol::code::{BusMode, ErrorCode, Expect, Outcome};
 pub use osc_protocol::wire::{Id, Inst, MgmtOp, Opcode, ResultCode};
 pub use osc_servo_abi::baud::BaudRate;

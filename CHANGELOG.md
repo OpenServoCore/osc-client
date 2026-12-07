@@ -5,7 +5,7 @@
 The first release.
 
 - `Client`, the async client over a `pipe::Pipe`, and `blocking::Client`, which wraps every call for synchronous programs. The client sends one request at a time, and a guard of 2 seconds by default (`DEFAULT_GUARD`) catches a dead adapter.
-- `session`: the record framing of the adapter link in both directions.
+- `session`: requests and response records of the OSC adapter protocol, version 1, over the [osc-adapter-protocol](https://github.com/OpenServoCore/osc-adapter-protocol) crate, which `protocol` re-exports. `connect` refuses an adapter of another protocol version and names both versions. `enter_bootloader`, also in `blocking`, hands an adapter of any version to its bootloader through the stable core alone.
 - The OSC protocol calls: ping, read, write (also held and with no reply), the group reads and writes, COMMIT, profile reads and the raw exchange.
 - `mgmt`: discovery by UID, ASSIGN, the bus rate search, the fleet baud change, the rescue sweep, CAL with its readback, SAVE, REBOOT and FACTORY.
 - `boot`: the tinyboot commands over the adapter, and the firmware install of an image on a fleet.
@@ -13,5 +13,6 @@ The first release.
 - `descriptor`: parsing, selection and value coding of descriptor JSON that the caller supplies.
 - `store_state`, `calib` and `pos_lut`: the stored state and refused modes, the gear class, and the position table read and write.
 - `cyclic`: `Cycle`, the hot loop of held group writes, one COMMIT and a telemetry group read.
-- `Error`, with the pipe, link, timeout, servo, tinyboot, descriptor, position table, install and layout cases.
-- Features `nusb` (default), `webusb`, `fake-adapter` and `bench`.
+- `pipe::Pipe`, the transport, with the carrier contract a transport meets. The USB pipes match the adapter by its vendor and product IDs and its interface class `ff/4f/00`.
+- `Error`, with the pipe, adapter protocol, timeout, servo, tinyboot, descriptor, position table, install and layout cases.
+- Features `nusb` (default), `webusb`, `fake-adapter` and `instrument`.

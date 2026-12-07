@@ -1,5 +1,6 @@
-//! Browser backend over WebUSB: the same vendor device as [`crate::nusb`],
-//! IF0, 1209:0001, from a page or worker. Bindings are hand-written: web-sys
+//! Browser backend over WebUSB: the same adapter interface as
+//! [`crate::nusb`], IF0 of 1209:0001 with class ff/4f/00, from a page or
+//! worker. Bindings are hand-written: web-sys
 //! keeps its WebUSB types behind `--cfg=web_sys_unstable_apis`, which every
 //! downstream build would have to set in rustflags.
 
@@ -7,15 +8,18 @@ use js_sys::Promise;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
-use osc_adapter_link::usb::USB_REQ_OPEN_SESSION;
+use osc_adapter_protocol::usb::{self, OPEN_SESSION};
 
 use crate::in_queue::InQueue;
-use crate::pipe::{OLD_ADAPTER, PID, Pipe, PipeError, VID};
+use crate::pipe::{
+    INTERFACE, INTERFACE_CLASS, INTERFACE_PROTOCOL, INTERFACE_SUBCLASS, OLD_ADAPTER, PID, Pipe,
+    PipeError, VID,
+};
 
 // WebUSB takes the endpoint number and derives the address from the
 // method (transferIn: `endpointNumber | 0x80`), so IN 0x81 is endpoint 1.
-const EP_OUT: u8 = 1;
-const EP_IN: u8 = 1;
+const EP_OUT: u8 = usb::EP_OUT & 0x7F;
+const EP_IN: u8 = usb::EP_IN & 0x7F;
 // The native pipe's sizing (`nusb` IN_DEPTH): each IN transfer completes on
 // a short packet, one record (~200 B at TEL rates, about 0.8 ms each), so
 // IN_DEPTH queued cover ~100 ms of the page not draining before the
@@ -95,11 +99,20 @@ fn check(status: String) -> Result<(), PipeError> {
     }
 }
 
-/// Prompt the user for an osc-adapter (must run from a user gesture).
+/// Prompt the user for an adapter (must run from a user gesture). Other
+/// devices share the test PID, so the filter names the interface class too
+/// (adapter-protocol sec 11.1).
 pub async fn request_device() -> Result<UsbDevice, PipeError> {
     let filter = js_sys::Object::new();
-    js_sys::Reflect::set(&filter, &"vendorId".into(), &VID.into()).map_err(js_err)?;
-    js_sys::Reflect::set(&filter, &"productId".into(), &PID.into()).map_err(js_err)?;
+    for (k, v) in [
+        ("vendorId", VID),
+        ("productId", PID),
+        ("classCode", INTERFACE_CLASS.into()),
+        ("subclassCode", INTERFACE_SUBCLASS.into()),
+        ("protocolCode", INTERFACE_PROTOCOL.into()),
+    ] {
+        js_sys::Reflect::set(&filter, &k.into(), &v.into()).map_err(js_err)?;
+    }
     let opts = js_sys::Object::new();
     let filters = js_sys::Array::of1(&filter);
     js_sys::Reflect::set(&opts, &"filters".into(), &filters).map_err(js_err)?;
@@ -149,13 +162,13 @@ pub async fn find_device(key: &DeviceKey) -> Result<UsbDevice, PipeError> {
 
 /// Before any bulk traffic: a previous page may have left records queued,
 /// and `selectConfiguration` sends nothing when the configuration is
-/// already active.
+/// already active (adapter-protocol sec 11.3).
 async fn open_session(device: &UsbDevice) -> Result<(), PipeError> {
     let setup = js_sys::Object::new();
     for (k, v) in [
         ("requestType", JsValue::from("vendor")),
         ("recipient", "interface".into()),
-        ("request", USB_REQ_OPEN_SESSION.into()),
+        ("request", OPEN_SESSION.into()),
         ("value", 0.into()),
         ("index", 0.into()),
     ] {
@@ -184,7 +197,7 @@ impl WebUsbPipe {
     pub async fn open(device: UsbDevice) -> Result<Self, PipeError> {
         settle(device.open()).await?;
         settle(device.select_configuration(1)).await?;
-        settle(device.claim_interface(0)).await?;
+        settle(device.claim_interface(INTERFACE)).await?;
         open_session(&device).await?;
         let mut rx = InQueue::new(IN_DEPTH);
         rx.fill(in_transfer(&device));

@@ -1,18 +1,35 @@
-//! The transport seam: a reliable ordered byte pipe to one adapter (the
-//! link contract in `osc_adapter_link::record`). Carrier chunking carries no
-//! meaning - records reassemble in the session.
+//! The transport seam: the carrier of the OSC adapter protocol to one
+//! adapter (adapter-protocol sec 10). Carrier chunking carries no meaning -
+//! records reassemble in the session.
 
 use std::fmt;
 use std::time::Duration;
 
-/// The osc-adapter's vendor device (link sec 8.1).
-pub use osc_adapter_link::usb::{PID, VID};
+/// The adapter's USB identity (adapter-protocol sec 11.1).
+pub use osc_adapter_protocol::usb::{
+    INTERFACE, INTERFACE_CLASS, INTERFACE_PROTOCOL, INTERFACE_SUBCLASS, PID, VID,
+};
 
 /// A stalled OPEN_SESSION request: the adapter firmware predates it.
 #[cfg(any(feature = "nusb", all(feature = "webusb", target_arch = "wasm32")))]
 pub(crate) const OLD_ADAPTER: &str =
     "the adapter refused OPEN_SESSION: its firmware is too old, reflash it";
 
+/// A carrier of the adapter protocol (adapter-protocol sec 10). An
+/// implementer:
+///
+/// - opens a session before it hands the pipe to a client, with the open its
+///   binding defines (adapter-protocol sec 11.3 for USB), so that no byte of
+///   an earlier session reaches [`Pipe::recv`] (property 5);
+/// - delivers each direction's bytes once, in order and unchanged, or
+///   reports an error (property 1), and hands bytes on without waiting for
+///   more to fill a transfer (property 3);
+/// - gives chunk boundaries no meaning: a chunk may hold part of a record or
+///   several records (property 2);
+/// - holds a send back while the adapter takes no bytes, and drops nothing
+///   (property 4);
+/// - reports the adapter's reset or departure as an error and does not go
+///   silent (property 6).
 pub trait Pipe {
     /// Deliver bytes in order, whole.
     fn send(&mut self, bytes: &[u8]) -> impl Future<Output = Result<(), PipeError>>;

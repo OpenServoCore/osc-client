@@ -1,21 +1,21 @@
 //! The firmware update session: every roster servo waits in its bootloader
-//! for the whole session (link sec 5), and one broadcast reset ends it, so
+//! for the whole session (adapter-protocol sec 6), and one broadcast reset ends it, so
 //! no servo that left its app hears a tinyboot byte after it. [`update`] composes the steps
 //! a bench can also run one at a time: [`enter`], [`list`],
 //! [`super::install`], [`super::reset_all`], [`confirm`].
 
 use std::time::Duration;
 
+use osc_adapter_protocol::code::{BusMode, ErrorCode};
 use osc_protocol::wire::Id;
 use osc_servo_abi::baud::BaudRate;
 
 use super::{BootInfo, CRC_NS_PER_BYTE, Image, MARGIN};
 use crate::client::Client;
 use crate::common;
-use crate::error::{Error, LinkError, RejectReason};
+use crate::error::{Error, LinkError};
 use crate::mgmt::{self, Found};
 use crate::pipe::Pipe;
-use crate::session::BusMode;
 
 /// The bootloader's id is the chip's 96-bit ESIG, the osc UID's first 12
 /// bytes (tinyboot-ch32 `hal::esig::uid`, servo-ch32 `hal::esig::uid`).
@@ -206,7 +206,7 @@ pub async fn confirm<P: Pipe>(
 /// whole fleet in its bootloader at `rate` (an osc rate, not
 /// [`super::BaudRate`]). Bootloaders off the roster are reported and left
 /// alone. The bus starts and ends in osc mode at its current rate.
-/// Per-device failures land in the [`Report`]; `Err` is the link itself,
+/// Per-device failures land in the [`Report`]; `Err` is the adapter session itself,
 /// after one try to return the bus to osc mode.
 pub async fn update<P: Pipe>(
     c: &mut Client<P>,
@@ -299,9 +299,8 @@ async fn session<P: Pipe>(
 }
 
 fn osc_mode<P: Pipe>(c: &Client<P>) -> Result<(), Error> {
-    use osc_adapter_link::record::MODE_OSC;
-    if c.info().mode != MODE_OSC {
-        return Err(Error::Link(LinkError::Rejected(RejectReason::WrongMode)));
+    if c.info().mode != BusMode::Osc {
+        return Err(Error::Link(LinkError::Rejected(ErrorCode::WrongMode)));
     }
     Ok(())
 }
@@ -318,7 +317,7 @@ fn device(uid: &[u8], id: Option<Id>, fate: Fate) -> Device {
     }
 }
 
-/// A verdict on one device, not a broken link.
+/// A verdict on one device, not a broken adapter session.
 fn per_device(e: &Error) -> bool {
     !matches!(
         e,
