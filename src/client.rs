@@ -463,6 +463,9 @@ impl<P: Pipe> Client<P> {
         if let Outcome::Timeout { slot } = reply.outcome {
             return Err(Error::Timeout { slot });
         }
+        if reply.statuses.is_empty() && reply.laps > 0 {
+            return Err(LinkError::Overrun.into());
+        }
         let [status] = <[Status; 1]>::try_from(reply.statuses)
             .map_err(|_| Error::UnexpectedReply("one status"))?;
         if id.is_unicast() && status.id != id.as_byte() {
@@ -1059,6 +1062,25 @@ mod tests {
             .frames
             .push_back(status_frame(1, ResultCode::Ok, &[0x34, 0x12, 0x01, 0x00]));
         assert_eq!(block_on(c.ping(id)).map(|p| p.model), Ok(0x1234));
+    }
+
+    #[test]
+    fn a_reply_lost_to_a_ring_overrun_answers_overrun_and_not_a_wrong_shape() {
+        let mut c = block_on(Client::connect(Scripted::new())).unwrap();
+        let id = Id::new(1);
+        c.pipe_mut().laps = 1;
+        assert_eq!(
+            block_on(c.ping(id)).err(),
+            Some(Error::Link(LinkError::Overrun))
+        );
+        c.pipe_mut()
+            .frames
+            .push_back(status_frame(1, ResultCode::Ok, &[0x34, 0x12, 0x01, 0x00]));
+        assert_eq!(
+            block_on(c.ping(id)).map(|p| p.model),
+            Ok(0x1234),
+            "a reply that arrived stands, whatever was lost around it"
+        );
     }
 
     fn status_frame(id: u8, result: ResultCode, payload: &[u8]) -> Vec<u8> {

@@ -20,7 +20,7 @@ pub use update::{
 };
 
 use crate::client::{Client, TbFrame, TbReply};
-use crate::error::{Error, Invalid};
+use crate::error::{Error, Invalid, LinkError};
 use crate::pipe::Pipe;
 
 /// The devices a `select` drew: each clean reply's id, as the device sent
@@ -494,6 +494,9 @@ fn only(r: TbReply) -> Result<TbFrame, Error> {
     let outcome = r.outcome;
     if let Outcome::Timeout { slot } = outcome {
         return Err(Error::Timeout { slot });
+    }
+    if r.frames.is_empty() && r.laps > 0 {
+        return Err(LinkError::Overrun.into());
     }
     r.frames
         .into_iter()

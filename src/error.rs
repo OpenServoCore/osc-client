@@ -90,6 +90,10 @@ pub enum LinkError {
     Desync(String),
     /// A record that does not parse at all.
     Malformed,
+    /// The adapter lost the reply before it copied it out, because its
+    /// receive ring was overrun. The servo did answer; what it answered is
+    /// not known.
+    Overrun,
     /// The adapter speaks another version of the adapter protocol: it takes
     /// no request but GET_INFO and ADAPTER_IAP (adapter-protocol sec 4), so
     /// it needs a firmware update ([`crate::enter_bootloader`]).
@@ -140,6 +144,9 @@ impl fmt::Display for LinkError {
                 write!(f, "the adapter session lost step ({m}): connect again")
             }
             LinkError::Malformed => f.write_str("a response record does not parse"),
+            LinkError::Overrun => {
+                f.write_str("the adapter lost the reply: its receive ring was overrun")
+            }
             LinkError::Version { adapter, client } => write!(
                 f,
                 "the adapter speaks adapter protocol version {adapter}, this client speaks \
