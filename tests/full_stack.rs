@@ -1,4 +1,4 @@
-//! Client -> records -> production LinkServer -> production engine -> sim
+//! Client -> records -> production ProtocolServer -> production engine -> sim
 //! wire -> production servo stack, all in-process (fake-adapter backend).
 //! Exercised through the blocking facade so both wrappers stay covered.
 
@@ -19,11 +19,12 @@ use osc_client::fake::{FakePipe, TelSample, TelemetryTick, Therm, heat_tau_s, se
 use osc_client::mgmt::{Found, Uid};
 use osc_client::pipe::{Pipe, PipeError};
 use osc_client::pos_lut::{self, INTERVALS, LutError, PosLut};
-use osc_client::session::{EngineCommand, LinkInfo, Record, Session};
+use osc_client::protocol::request::Request;
+use osc_client::session::{AdapterInfo, Record, Session};
 use osc_client::store_state::{self, CALIB_DEFAULTS, CONFIG_DEFAULTS, UNSAVED, fault};
 use osc_client::{
-    BaudRate, BusMode, Error, Id, Inst, LinkError, Opcode, Outcome, RejectReason, ResultCode,
-    StreamReply, TbExpect,
+    BaudRate, BusMode, Error, ErrorCode, Expect, Id, Inst, LinkError, Opcode, Outcome, ResultCode,
+    StreamReply,
 };
 use osc_integration::sim::{Source, expect_tel_payload, status};
 use osc_protocol::tel::{Chunk, Chunks};
@@ -78,21 +79,23 @@ fn read_i32(c: &mut Client<FakePipe>, id: Id, addr: u16) -> i32 {
 }
 
 #[test]
-fn connect_reports_link_info() {
-    use osc_adapter_core::link::{MAX_REQUEST, MAX_RESPONSE};
-    use osc_adapter_link::record as rec;
+fn connect_reports_adapter_info() {
+    use osc_adapter_core::server::{MAX_REQUEST, MAX_RESPONSE};
+    use osc_client::protocol::code::Features;
+    use osc_client::protocol::result::VERSION;
     let c = fleet(&[1]);
     let info = c.info();
+    assert_eq!(info.version, VERSION);
     assert!(info.ticks_per_us > 0);
     // The sim stands in for a LinkE.
-    let instrument = if cfg!(feature = "bench") {
-        rec::FEATURE_INSTRUMENT
+    let instrument = if cfg!(feature = "instrument") {
+        Features::INSTRUMENT
     } else {
         0
     };
     assert_eq!(
         info.features,
-        rec::FEATURE_RAILS | rec::FEATURE_ADAPTER_IAP | rec::FEATURE_TINYBOOT | instrument
+        Features(Features::RAILS | Features::ADAPTER_IAP | Features::TINYBOOT | instrument)
     );
     assert_eq!(info.max_request as usize, MAX_REQUEST);
     assert_eq!(info.max_response as usize, MAX_RESPONSE);
@@ -100,7 +103,7 @@ fn connect_reports_link_info() {
         info.max_tb_payload as usize,
         osc_bus_controller::engine::MAX_TB_PAYLOAD
     );
-    assert_eq!(info.mode, rec::MODE_OSC);
+    assert_eq!(info.mode, BusMode::Osc);
     assert_eq!(info.bps, 1_000_000);
     assert_eq!(info.deadline_us, 1000);
     // A chip-less adapter has nothing to report.
@@ -114,29 +117,29 @@ fn adapter_errors_surface_as_their_reject_reason() {
     let read = Inst::instruction(Opcode::Read, 0);
     assert_eq!(
         c.exchange(Id::new(5), read, &[1]).unwrap_err(),
-        Error::Link(LinkError::Rejected(RejectReason::BadPayload))
+        Error::Link(LinkError::Rejected(ErrorCode::BadPayload))
     );
     let status = Inst::status(ResultCode::Ok, false);
     assert_eq!(
         c.exchange(Id::new(5), status, &[]).unwrap_err(),
-        Error::Link(LinkError::Rejected(RejectReason::BadInst))
+        Error::Link(LinkError::Rejected(ErrorCode::BadInst))
     );
     c.ping(Id::new(5)).expect("still in step");
 
     // A framing breach answers on no seq; the client surfaces it as the
     // adapter refusing its request, and only a new session recovers.
     let mut pipe = c.into_pipe();
-    pipe.sim_mut().link_send(&[1, 0]);
+    pipe.sim_mut().adapter_send(&[1, 0]);
     assert_eq!(
         Client::connect(pipe).err(),
-        Some(Error::Link(LinkError::Rejected(RejectReason::Framing)))
+        Some(Error::Link(LinkError::Rejected(ErrorCode::Framing)))
     );
 }
 
 #[test]
 fn a_new_session_recovers_from_a_framing_breach() {
     let mut pipe = FakePipe::new(BaudRate::B1000000, &[5]);
-    pipe.sim_mut().link_send(&[0xFF, 0xFF]);
+    pipe.sim_mut().adapter_send(&[0xFF, 0xFF]);
     pipe.reopen();
     let mut c = Client::connect(pipe).expect("connect");
     c.ping(Id::new(5)).expect("ping");
@@ -336,7 +339,7 @@ fn a_command_or_a_move_is_never_sent_again() {
 fn invalid_id_rejects_before_the_wire() {
     let mut c = fleet(&[5]);
     match c.ping(Id::new(0)) {
-        Err(Error::Link(LinkError::Rejected(RejectReason::BadId))) => {}
+        Err(Error::Link(LinkError::Rejected(ErrorCode::BadId))) => {}
         other => panic!("expected BadId rejection, got {other:?}"),
     }
 }
@@ -568,36 +571,35 @@ fn rails_masked_sets_compose_and_read_back() {
 
 /// GET_INFO sent beside the client's own session, so its answer is the
 /// adapter's view rather than the client's cached copy.
-fn fresh_info(c: &mut Client<FakePipe>) -> LinkInfo {
+fn fresh_info(c: &mut Client<FakePipe>) -> AdapterInfo {
     let mut s = Session::new();
     let mut out = Vec::new();
-    s.encode_get_info(&mut out);
+    s.encode(&mut out, &Request::GetInfo).expect("GET_INFO");
     let sim = c.pipe_mut().sim_mut();
-    sim.link_send(&out);
+    sim.adapter_send(&out);
     sim.run();
-    s.on_bytes(&sim.link_recv());
+    s.on_bytes(&sim.adapter_recv());
     let Ok(Some(Record::Done { result, .. })) = s.next_record() else {
         panic!("no INFO");
     };
-    LinkInfo::parse(&result).expect("INFO parses")
+    AdapterInfo::parse(&result).expect("INFO parses")
 }
 
-const WRONG_MODE: Error = Error::Link(LinkError::Rejected(RejectReason::WrongMode));
-const TB_WINDOW: Duration = Duration::from_millis(5);
+const WRONG_MODE: Error = Error::Link(LinkError::Rejected(ErrorCode::WrongMode));
+const TB_WINDOW_US: u32 = 5_000;
 
 #[test]
 fn set_bus_moves_the_bus_to_tinyboot_and_back() {
-    use osc_adapter_link::record as rec;
     let mut c = fleet(&[1]);
     c.set_bus(BusMode::Tinyboot, 115_200).expect("to tinyboot");
-    assert_eq!((c.info().mode, c.info().bps), (rec::MODE_TINYBOOT, 115_200));
+    assert_eq!((c.info().mode, c.info().bps), (BusMode::Tinyboot, 115_200));
     let fresh = fresh_info(&mut c);
-    assert_eq!((fresh.mode, fresh.bps), (rec::MODE_TINYBOOT, 115_200));
+    assert_eq!((fresh.mode, fresh.bps), (BusMode::Tinyboot, 115_200));
 
     c.set_bus(BusMode::Osc, 2_000_000).expect("back to osc");
-    assert_eq!((c.info().mode, c.info().bps), (rec::MODE_OSC, 2_000_000));
+    assert_eq!((c.info().mode, c.info().bps), (BusMode::Osc, 2_000_000));
     let fresh = fresh_info(&mut c);
-    assert_eq!((fresh.mode, fresh.bps), (rec::MODE_OSC, 2_000_000));
+    assert_eq!((fresh.mode, fresh.bps), (BusMode::Osc, 2_000_000));
 }
 
 #[test]
@@ -611,8 +613,7 @@ fn tinyboot_mode_refuses_osc_exchanges() {
 fn osc_mode_refuses_tb_exchange() {
     let mut c = fleet(&[1]);
     assert_eq!(
-        c.tb_exchange(TbExpect::Collect, TB_WINDOW, 0, 0, 0, &[])
-            .unwrap_err(),
+        c.tb_exchange(collect(), 0, 0, 0, &[]).unwrap_err(),
         WRONG_MODE
     );
 }
@@ -621,9 +622,7 @@ fn osc_mode_refuses_tb_exchange() {
 fn tb_collect_with_no_device_completes_empty() {
     let mut c = fleet(&[1]);
     c.set_bus(BusMode::Tinyboot, 115_200).expect("to tinyboot");
-    let r = c
-        .tb_exchange(TbExpect::Collect, TB_WINDOW, 0, 0, 0, &[])
-        .expect("collect");
+    let r = c.tb_exchange(collect(), 0, 0, 0, &[]).expect("collect");
     assert_eq!(r.outcome, Outcome::Complete);
     assert!(r.frames.is_empty());
     assert_eq!(r.garble, 0);
@@ -634,7 +633,15 @@ fn tb_expect_one_with_no_device_times_out() {
     let mut c = fleet(&[1]);
     c.set_bus(BusMode::Tinyboot, 115_200).expect("to tinyboot");
     let r = c
-        .tb_exchange(TbExpect::One, TB_WINDOW, 0, 0, 0, &[])
+        .tb_exchange(
+            Expect::One {
+                window_us: TB_WINDOW_US,
+            },
+            0,
+            0,
+            0,
+            &[],
+        )
         .expect("one");
     assert!(matches!(r.outcome, Outcome::Timeout { .. }), "{r:?}");
     assert!(r.frames.is_empty());
@@ -645,14 +652,7 @@ fn tb_expect_none_is_sent() {
     let mut c = fleet(&[1]);
     c.set_bus(BusMode::Tinyboot, 115_200).expect("to tinyboot");
     let r = c
-        .tb_exchange(
-            TbExpect::None,
-            Duration::ZERO,
-            3,
-            0x0008_0400,
-            0x01,
-            &[0xDE, 0xAD],
-        )
+        .tb_exchange(Expect::None, 3, 0x0008_0400, 0x01, &[0xDE, 0xAD])
         .expect("none");
     assert_eq!(r.outcome, Outcome::Sent);
     assert!(r.frames.is_empty());
@@ -663,12 +663,18 @@ fn tb_addr_past_24_bits_is_refused_unsent() {
     let mut c = fleet(&[1]);
     c.set_bus(BusMode::Tinyboot, 115_200).expect("to tinyboot");
     assert_eq!(
-        c.tb_exchange(TbExpect::None, Duration::ZERO, 3, 0x0100_0000, 0, &[])
+        c.tb_exchange(Expect::None, 3, 0x0100_0000, 0, &[])
             .unwrap_err(),
-        Error::Link(LinkError::Rejected(RejectReason::Malformed))
+        Error::Link(LinkError::Rejected(ErrorCode::Malformed))
     );
-    c.tb_exchange(TbExpect::None, Duration::ZERO, 3, 0x00FF_FFFF, 0, &[])
+    c.tb_exchange(Expect::None, 3, 0x00FF_FFFF, 0, &[])
         .expect("24-bit addr");
+}
+
+fn collect() -> Expect {
+    Expect::Collect {
+        window_us: TB_WINDOW_US,
+    }
 }
 
 #[test]
@@ -1258,13 +1264,12 @@ fn update_reports_a_chosen_id_nobody_has() {
 
 #[test]
 fn reconnect_returns_the_bus_to_osc() {
-    use osc_adapter_link::record as rec;
     let mut c = fleet(&[1]);
     c.set_bus(BusMode::Tinyboot, 115_200).expect("to tinyboot");
     let mut pipe = c.into_pipe();
     pipe.reopen();
     let c = Client::connect(pipe).expect("reconnect");
-    assert_eq!((c.info().mode, c.info().bps), (rec::MODE_OSC, 500_000));
+    assert_eq!((c.info().mode, c.info().bps), (BusMode::Osc, 500_000));
 }
 
 #[test]
@@ -1846,7 +1851,7 @@ fn lut_recommit_judges_the_live_table_against_the_new_stops() {
 }
 
 /// The park mechanism itself is pinned in osc-integration's `cross_baud`
-/// suite - the link-mode rig cannot hold a parked resolver across
+/// suite - the adapter-mode rig cannot hold a parked resolver across
 /// commands (every exchange drains the sim queue = unbounded quiet), so
 /// this level pins the paced choreography only.
 #[test]
@@ -1960,7 +1965,7 @@ fn cycle_profile_telemetry_streams_the_slot() {
 
 // --- wire instrument (0x6x family) ---
 
-#[cfg(feature = "bench")]
+#[cfg(feature = "instrument")]
 mod wire {
     use super::*;
 
@@ -1998,31 +2003,23 @@ mod wire {
     fn wire_burst_rejects_unencodable_frames_client_side() {
         let mut c = fleet(&[5]);
         let err = c.wire_burst(&[&[]]).unwrap_err();
-        assert_eq!(
-            err,
-            Error::Link(LinkError::Rejected(RejectReason::Malformed))
-        );
+        assert_eq!(err, Error::Link(LinkError::Rejected(ErrorCode::Malformed)));
         let long = vec![0u8; 256];
         let err = c.wire_burst(&[&long]).unwrap_err();
-        assert_eq!(
-            err,
-            Error::Link(LinkError::Rejected(RejectReason::Malformed))
-        );
+        assert_eq!(err, Error::Link(LinkError::Rejected(ErrorCode::Malformed)));
     }
 
     #[test]
-    fn wire_burst_fills_one_link_record_and_refuses_more() {
+    fn wire_burst_fills_one_request_record_and_refuses_more() {
         let mut c = fleet(&[5]);
-        assert_eq!(osc_adapter_core::link::WIRE_BURST_STREAM_MAX, 507);
+        assert_eq!(osc_adapter_core::server::WIRE_BURST_STREAM_MAX, 507);
         let full = vec![0xAAu8; 168];
         c.wire_burst(&[&full, &full, &full]).expect("507 B train");
         let over = vec![0xAAu8; 126];
         let err = c.wire_burst(&[&over, &over, &over, &over]).unwrap_err();
-        assert_eq!(
-            err,
-            Error::Link(LinkError::Rejected(RejectReason::Malformed))
-        );
-        c.wire_burst(&[&full]).expect("the link is still in step");
+        assert_eq!(err, Error::Link(LinkError::Rejected(ErrorCode::Malformed)));
+        c.wire_burst(&[&full])
+            .expect("the session is still in step");
     }
 
     #[test]
@@ -2031,10 +2028,7 @@ mod wire {
         // A bare break never raises TC, so the engine refuses to wedge on it -
         // pinned here as the round-trip ERROR path.
         let err = c.wire_send(&[]).unwrap_err();
-        assert_eq!(
-            err,
-            Error::Link(LinkError::Rejected(RejectReason::Malformed))
-        );
+        assert_eq!(err, Error::Link(LinkError::Rejected(ErrorCode::Malformed)));
     }
 
     #[test]
@@ -2054,7 +2048,7 @@ mod wire {
     #[should_panic(expected = "attempt to divide by zero")]
     fn panic_adapter_reaches_the_adapters_panic() {
         let mut c = fleet(&[5]);
-        // The fake adapter runs the link server in this process, so the
+        // The fake adapter runs the protocol server in this process, so the
         // adapter's panic is the test's.
         let _ = c.panic_adapter();
     }
@@ -2165,31 +2159,33 @@ fn reopen_mid_burst_cancels_it_and_the_next_frame_waits_for_quiet() {
     // A host arms a burst and vanishes before reading a record.
     let mut p = [0u8; 8];
     let n = osc_protocol::build::write(&mut p, TEL_COUNT, &40u16.to_le_bytes()).expect("payload");
-    let arm = EngineCommand::ExchangeStream {
-        id: Id::new(5),
-        inst: Inst::instruction(Opcode::Write, 0),
-        payload: &p[..n],
+    let arm = Request::OscStream {
         window_us: BURST_WINDOW.as_micros() as u32,
+        id: 5,
+        inst: Inst::instruction(Opcode::Write, 0).as_byte(),
+        payload: &p[..n],
     };
     let mut out = Vec::new();
-    Session::new().encode_submit(&mut out, &arm);
-    pipe.sim_mut().link_send(&out);
+    Session::new().encode(&mut out, &arm).expect("arm");
+    pipe.sim_mut().adapter_send(&out);
     pipe.reopen();
 
     // The next session starts clean: INFO first, and its bus request is
     // accepted at once, the cancelled burst no longer owning the bus.
     let mut s = Session::new();
     let mut out = Vec::new();
-    let info = s.encode_get_info(&mut out);
-    let ping = s.encode_submit(
-        &mut out,
-        &EngineCommand::Exchange {
-            id: Id::new(5),
-            inst: Inst::instruction(Opcode::Ping, 0),
-            payload: &[],
-        },
-    );
-    pipe.sim_mut().link_send(&out);
+    let info = s.encode(&mut out, &Request::GetInfo).expect("GET_INFO");
+    let ping = s
+        .encode(
+            &mut out,
+            &Request::OscExchange {
+                id: 5,
+                inst: Inst::instruction(Opcode::Ping, 0).as_byte(),
+                payload: &[],
+            },
+        )
+        .expect("ping");
+    pipe.sim_mut().adapter_send(&out);
     let frames = pipe.sim_mut().run();
 
     // The servo still streams what the arm asked for; the ping waits out
@@ -2209,7 +2205,7 @@ fn reopen_mid_burst_cancels_it_and_the_next_frame_waits_for_quiet() {
         .expect("the ping went out");
     assert!(ping_at > burst.last().unwrap().end, "ping after the burst");
 
-    s.on_bytes(&pipe.sim_mut().link_recv());
+    s.on_bytes(&pipe.sim_mut().adapter_recv());
     assert!(matches!(
         s.next_record(),
         Ok(Some(Record::Done { seq, kind, .. })) if (seq, kind) == (info.seq, info.kind)
@@ -2223,8 +2219,8 @@ fn reopen_mid_burst_cancels_it_and_the_next_frame_waits_for_quiet() {
     };
     assert_eq!((seq, kind), (ping.seq, ping.kind));
     assert_eq!(
-        osc_adapter_link::record::ExchangeResult::parse(&result).map(|x| x.outcome),
-        Some(Outcome::Complete)
+        osc_client::protocol::result::Exchange::parse(&result).map(|x| x.outcome),
+        Ok(Outcome::Complete)
     );
     assert_eq!(s.next_record(), Ok(None), "no burst frame leaked");
 }

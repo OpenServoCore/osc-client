@@ -1,5 +1,5 @@
 //! The wire instrument: raw TX ops plus hardware-timestamped edge capture,
-//! the adapter's instrument kinds (link sec 9). Deliberate protocol-
+//! the adapter's instrument requests (adapter-protocol sec 9). Deliberate protocol-
 //! breaking lives here and only here: OSC_EXCHANGE stays valid-by-
 //! construction, these ops bypass the adapter's shape validation on
 //! purpose (malformed frames are the point of an instrument). Wire ops are
@@ -19,12 +19,14 @@
 //! quiet stretch stays exact as long as some EMPTY drain lands within a
 //! wrap of it - empty drains lift the anchor along `now`.
 
-use osc_adapter_link::record as rec;
+use osc_adapter_protocol::code::ErrorCode;
+use osc_adapter_protocol::envelope::HEADER;
+use osc_adapter_protocol::request::Request;
+use osc_adapter_protocol::result::{Edges, Released};
 
 use crate::client::Client;
-use crate::error::{Error, LinkError, RejectReason};
+use crate::error::{Error, LinkError};
 use crate::pipe::Pipe;
-use crate::session::Tag;
 
 /// Line level after a captured edge: `Low` is a falling edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,9 +58,7 @@ impl<P: Pipe> Client<P> {
     /// One law break plus `bytes` verbatim: no validation, any shape.
     /// Returns the wire-release tick.
     pub async fn wire_send(&mut self, bytes: &[u8]) -> Result<u32, Error> {
-        let mut out = Vec::new();
-        let tag = self.session.encode_wire_send(&mut out, bytes);
-        self.await_release(&out, tag).await
+        self.await_release(&Request::WireSend { bytes }).await
     }
 
     /// Break-framed frames back-to-back at bus pace (inter-frame gap under
@@ -70,32 +70,30 @@ impl<P: Pipe> Client<P> {
         let mut stream = Vec::new();
         for f in frames {
             if f.is_empty() || f.len() > 255 {
-                return Err(Error::Link(LinkError::Rejected(RejectReason::Malformed)));
+                return Err(Error::Link(LinkError::Rejected(ErrorCode::Malformed)));
             }
             stream.push(f.len() as u8);
             stream.extend_from_slice(f);
         }
         if stream.len() > self.wire_burst_stream_max() {
-            return Err(Error::Link(LinkError::Rejected(RejectReason::Malformed)));
+            return Err(Error::Link(LinkError::Rejected(ErrorCode::Malformed)));
         }
-        let mut out = Vec::new();
-        let tag = self.session.encode_wire_burst(&mut out, &stream);
-        self.await_release(&out, tag).await
+        self.await_release(&Request::WireBurst { frames: &stream })
+            .await
     }
 
     /// The longest WIRE_BURST frame train this adapter takes: its largest
-    /// request (INFO `max_request`) less the record header (link sec 9).
+    /// request (INFO `max_request`) less the record header
+    /// (adapter-protocol sec 9.1).
     pub fn wire_burst_stream_max(&self) -> usize {
-        (self.info().max_request as usize).saturating_sub(rec::HEADER)
+        (self.info().max_request as usize).saturating_sub(HEADER)
     }
 
     /// Hold the wire dominant-low for `us`, any width. On a powered fleet a
     /// pulse of 250 us or more can switch a servo to the rescue baud, and
     /// one of 800 us or more switches every servo (protocol sec 8.1).
     pub async fn wire_pulse_low(&mut self, us: u16) -> Result<u32, Error> {
-        let mut out = Vec::new();
-        let tag = self.session.encode_wire_pulse(&mut out, us);
-        self.await_release(&out, tag).await
+        self.await_release(&Request::WirePulse { us }).await
     }
 
     /// `announce` as a break-framed frame, then `breaks` bare law breaks
@@ -109,56 +107,52 @@ impl<P: Pipe> Client<P> {
         gap_us: u16,
         breaks: u8,
     ) -> Result<u32, Error> {
-        let mut out = Vec::new();
-        let tag = self
-            .session
-            .encode_wire_train(&mut out, announce, gap_us, breaks);
-        self.await_release(&out, tag).await
+        self.await_release(&Request::WireTrain {
+            gap_us,
+            breaks,
+            announce,
+        })
+        .await
     }
 
     /// Arbitrary bus controller UART rate, raw bps: off-catalog divisors
     /// allowed (the trim suite's host-detune probe). Catalog rate changes
     /// belong to [`Client::bus_baud`].
     pub async fn wire_baud(&mut self, bps: u32) -> Result<(), Error> {
-        let mut out = Vec::new();
-        let tag = self.session.encode_wire_baud(&mut out, bps);
-        self.request_empty(&out, tag).await
+        self.request_empty(&Request::WireBaud { bps }).await
     }
 
     /// One capture drain (up to the adapter's per-polarity cap; loop until
     /// empty to exhaust a backlog).
     pub async fn drain_edges(&mut self) -> Result<EdgeDrain, Error> {
-        let mut out = Vec::new();
-        let tag = self.session.encode_edge_drain(&mut out, u8::MAX);
-        let result = self.request_done(&out, tag).await?;
+        let result = self
+            .request_done(&Request::EdgeDrain { max: u8::MAX })
+            .await?;
         decode_drain(&mut self.anchor, &result).ok_or(Error::Link(LinkError::Malformed))
     }
 
     /// Drop undrained captures and the sticky overflow flag.
     pub async fn reset_capture(&mut self) -> Result<(), Error> {
-        let mut out = Vec::new();
-        let tag = self.session.encode_capture_reset(&mut out);
-        self.request_empty(&out, tag).await?;
+        self.request_empty(&Request::CaptureReset).await?;
         self.anchor = EdgeAnchor::default();
         Ok(())
     }
 
-    /// Make the adapter's firmware panic (link sec 9). Nothing answers the
+    /// Make the adapter's firmware panic (adapter-protocol sec 9.3). Nothing answers the
     /// request: the adapter resets and leaves USB, and this client's
     /// session ends. A new connection reads the panic's crash fields in
     /// INFO.
     pub async fn panic_adapter(&mut self) -> Result<(), Error> {
         let mut out = Vec::new();
-        self.session.encode_adapter_panic(&mut out);
+        self.encode(&mut out, &Request::AdapterPanic)?;
         Ok(self.pipe.send(&out).await?)
     }
 
     /// A wire op's DONE: the tick the adapter released the wire.
-    async fn await_release(&mut self, out: &[u8], tag: Tag) -> Result<u32, Error> {
-        match self.request_done(out, tag).await?[..] {
-            [t0, t1, t2, t3] => Ok(u32::from_le_bytes([t0, t1, t2, t3])),
-            _ => Err(Error::Link(LinkError::Malformed)),
-        }
+    async fn await_release(&mut self, req: &Request<'_>) -> Result<u32, Error> {
+        let result = self.request_done(req).await?;
+        let r = Released::parse(&result).map_err(|_| LinkError::Malformed)?;
+        Ok(r.tick)
     }
 }
 
@@ -178,31 +172,14 @@ impl EdgeDecoder {
 }
 
 fn decode_drain(anchor: &mut EdgeAnchor, result: &[u8]) -> Option<EdgeDrain> {
-    let (overflow, now, falls, rises) = parse_edges(result)?;
+    let e = Edges::parse(result).ok()?;
+    let falls: Vec<u16> = e.falls.iter().collect();
+    let rises: Vec<u16> = e.rises.iter().collect();
     Some(EdgeDrain {
-        edges: unwrap_drain(anchor, now, &falls, &rises),
-        overflow,
-        now,
+        edges: unwrap_drain(anchor, e.now, &falls, &rises),
+        overflow: e.overflow,
+        now: e.now,
     })
-}
-
-/// EDGE_DRAIN's result: `flags(1) now(4) fall_n(1) rise_n(1) falls rises`
-/// (link sec 9), exactly.
-fn parse_edges(r: &[u8]) -> Option<(bool, u32, Vec<u16>, Vec<u16>)> {
-    let [flags, n0, n1, n2, n3, fall_n, rise_n, ref ticks @ ..] = r[..] else {
-        return None;
-    };
-    let (fall_n, rise_n) = (fall_n as usize, rise_n as usize);
-    if ticks.len() != 2 * (fall_n + rise_n) {
-        return None;
-    }
-    let tick = |i: usize| u16::from_le_bytes([ticks[2 * i], ticks[2 * i + 1]]);
-    Some((
-        flags & 1 != 0,
-        u32::from_le_bytes([n0, n1, n2, n3]),
-        (0..fall_n).map(tick).collect(),
-        (fall_n..fall_n + rise_n).map(tick).collect(),
-    ))
 }
 
 /// The single unwrap chain over the merged edge stream, cleared by

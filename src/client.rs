@@ -7,17 +7,20 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use futures_lite::future;
-use osc_adapter_link::record::{self as rec, ExchangeResult};
-use osc_adapter_link::request::{Command, Outcome, TbExpect};
+use osc_adapter_protocol::code::{BusMode, ErrorCode, Expect, Outcome};
+use osc_adapter_protocol::envelope::{KIND_NONE, SEQ_NONE};
+use osc_adapter_protocol::request::Request;
+use osc_adapter_protocol::response::{self, OscFrame};
+use osc_adapter_protocol::result::{self as results, BusState, Exchange, RailState};
 use osc_protocol::build;
 use osc_protocol::wire::{Id, Inst, MAX_PAYLOAD, Opcode, ResultCode};
 use osc_servo_abi::baud::BaudRate;
 use osc_servo_abi::table;
 use osc_servo_abi::version::unpack_version;
 
-use crate::error::{Error, LinkError, RejectReason};
+use crate::error::{Error, LinkError};
 use crate::pipe::{Pipe, PipeError};
-use crate::session::{BusMode, LinkInfo, Record, Session, Tag};
+use crate::session::{AdapterInfo, Record, Session, Tag};
 
 /// One decoded status frame: the responder's verdict plus payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,8 +75,8 @@ pub struct StreamReply {
     pub laps: u16,
 }
 
-/// One clean tinyboot reply (link sec 7.1), sync word, length and CRC
-/// stripped.
+/// One clean tinyboot reply (adapter-protocol sec 8.2), sync word, length
+/// and CRC stripped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TbFrame {
     pub slot: u8,
@@ -86,17 +89,15 @@ pub struct TbFrame {
 
 impl TbFrame {
     pub(crate) fn parse(slot: u8, frame: &[u8]) -> Result<Self, Error> {
-        match *frame {
-            [cmd, status, a0, a1, a2, flags, ref data @ ..] => Ok(Self {
-                slot,
-                cmd,
-                status,
-                addr: u32::from_le_bytes([a0, a1, a2, 0]),
-                flags,
-                data: data.to_vec(),
-            }),
-            _ => Err(Error::Link(LinkError::Malformed)),
-        }
+        let f = response::TbFrame::parse(frame).map_err(|_| LinkError::Malformed)?;
+        Ok(Self {
+            slot,
+            cmd: f.cmd,
+            status: f.status,
+            addr: f.addr,
+            flags: f.flags,
+            data: f.data.to_vec(),
+        })
     }
 }
 
@@ -140,9 +141,9 @@ const WINDOW_MARGIN: Duration = Duration::from_secs(1);
 pub struct Client<P: Pipe> {
     pub(crate) pipe: P,
     pub(crate) session: Session,
-    #[cfg(feature = "bench")]
+    #[cfg(feature = "instrument")]
     pub(crate) anchor: crate::wire::EdgeAnchor,
-    info: LinkInfo,
+    info: AdapterInfo,
     guard: Duration,
     /// A request sent whose terminal record was never read, and its guard:
     /// its future was dropped after the send. The next request reads its
@@ -165,35 +166,50 @@ pub fn layout_matches(fw: u16) -> bool {
 }
 
 impl<P: Pipe> Client<P> {
-    /// The session's first request is GET_INFO (link sec 2); its INFO
-    /// carries the tick rate results are counted in.
+    /// The session's first request is GET_INFO (adapter-protocol sec 2); its
+    /// INFO carries the protocol version and the tick rate results are
+    /// counted in. An adapter of another version is refused with both
+    /// numbers, and nothing but the GET_INFO is sent to it
+    /// (adapter-protocol sec 4).
     pub async fn connect(pipe: P) -> Result<Self, Error> {
-        let mut c = Self {
+        let mut c = Self::before_info(pipe);
+        let result = c.request_done(&Request::GetInfo).await?;
+        let version = results::version(&result).map_err(|_| LinkError::Malformed)?;
+        if version != results::VERSION {
+            return Err(desync_msg(format!(
+                "the adapter speaks adapter protocol version {version}, this client speaks \
+                 version {}: update the adapter's firmware",
+                results::VERSION
+            )));
+        }
+        c.info = AdapterInfo::parse(&result)
+            .ok()
+            .filter(|i| i.ticks_per_us != 0)
+            .ok_or(LinkError::Malformed)?;
+        c.session.set_max_response(c.info.max_response);
+        Ok(c)
+    }
+
+    /// A client that has read no INFO yet: its limits are its own.
+    fn before_info(pipe: P) -> Self {
+        let mut info = AdapterInfo::default();
+        info.ticks_per_us = 1;
+        info.max_request = u16::MAX;
+        Self {
             pipe,
             session: Session::new(),
-            #[cfg(feature = "bench")]
+            #[cfg(feature = "instrument")]
             anchor: Default::default(),
-            info: LinkInfo {
-                ticks_per_us: 1,
-                max_request: u16::MAX,
-                ..Default::default()
-            },
+            info,
             guard: DEFAULT_GUARD,
             outstanding: None,
             resend: false,
             resent: 0,
             versions: BTreeMap::new(),
-        };
-        let mut out = Vec::new();
-        let tag = c.session.encode_get_info(&mut out);
-        let result = c.request_done(&out, tag).await?;
-        c.info = LinkInfo::parse(&result)
-            .filter(|i| i.ticks_per_us != 0)
-            .ok_or(LinkError::Malformed)?;
-        Ok(c)
+        }
     }
 
-    pub fn info(&self) -> LinkInfo {
+    pub fn info(&self) -> AdapterInfo {
         self.info
     }
 
@@ -262,31 +278,29 @@ impl<P: Pipe> Client<P> {
         }
     }
 
-    /// Send one encoded request and gather it to its DONE: the FRAMEs on
-    /// its seq (as `slot, frame`), then the DONE's result. An ERROR on the
-    /// seq, or the framing ERROR no seq owns, is the adapter refusing it.
-    /// A record past INFO `max_request` is refused as `MALFORMED` and not
-    /// sent: the adapter would take it as a framing breach (link sec 3.3).
+    /// Send one request and gather it to its DONE: the FRAMEs on its seq
+    /// (as `slot, frame`), then the DONE's result. An ERROR on the seq, or
+    /// the framing ERROR no seq owns, is the adapter refusing it. A request
+    /// the codec refuses, or one whose record passes INFO `max_request`, is
+    /// refused as `MALFORMED` and not sent: the adapter would answer it so,
+    /// or take it as a framing breach (adapter-protocol sec 3.5).
     pub(crate) async fn request(
         &mut self,
-        out: &[u8],
-        tag: Tag,
+        req: &Request<'_>,
     ) -> Result<(Vec<(u8, Vec<u8>)>, Vec<u8>), Error> {
-        self.request_within(out, tag, self.guard).await
+        self.request_within(req, self.guard).await
     }
 
     /// [`Self::request`] under `guard` in place of the client's own.
     async fn request_within(
         &mut self,
-        out: &[u8],
-        tag: Tag,
+        req: &Request<'_>,
         guard: Duration,
     ) -> Result<(Vec<(u8, Vec<u8>)>, Vec<u8>), Error> {
-        if out.len() > self.info.max_request as usize {
-            return Err(Error::Link(LinkError::Rejected(RejectReason::Malformed)));
-        }
+        let mut out = Vec::new();
+        let tag = self.encode(&mut out, req)?;
         self.read_off_outstanding().await?;
-        self.pipe.send(out).await?;
+        self.pipe.send(&out).await?;
         self.outstanding = Some((tag, guard));
         let mut frames = Vec::new();
         loop {
@@ -298,16 +312,24 @@ impl<P: Pipe> Client<P> {
                 }
                 Record::Error { seq, kind, code }
                     if (seq, kind) == (tag.seq, tag.kind)
-                        || (seq, kind) == (rec::SEQ_NONE, rec::KIND_NONE) =>
+                        || (seq, kind) == (SEQ_NONE, KIND_NONE) =>
                 {
                     self.outstanding = None;
-                    return Err(Error::Link(LinkError::Rejected(RejectReason::from_byte(
-                        code,
-                    ))));
+                    return Err(Error::Link(LinkError::Rejected(code)));
                 }
                 other => return Err(desync(&format!("a response to {tag:?}"), &other)),
             }
         }
+    }
+
+    /// Encode `req` onto `out` for sending: refused as `MALFORMED` when the
+    /// codec refuses it or its record passes INFO `max_request`.
+    pub(crate) fn encode(&mut self, out: &mut Vec<u8>, req: &Request<'_>) -> Result<Tag, Error> {
+        const REFUSED: Error = Error::Link(LinkError::Rejected(ErrorCode::Malformed));
+        if req.encoded_len() > self.info.max_request as usize {
+            return Err(REFUSED);
+        }
+        self.session.encode(out, req).map_err(|_| REFUSED)
     }
 
     /// Discard the records of a request dropped after its send, up to and
@@ -317,7 +339,7 @@ impl<P: Pipe> Client<P> {
             match self.next_record(guard).await? {
                 Record::Frame { seq, .. } if seq == tag.seq => {}
                 Record::Done { seq, .. } if seq == tag.seq => self.outstanding = None,
-                Record::Error { seq, .. } if seq == tag.seq || seq == rec::SEQ_NONE => {
+                Record::Error { seq, .. } if seq == tag.seq || seq == SEQ_NONE => {
                     self.outstanding = None
                 }
                 other => return Err(desync(&format!("the rest of {tag:?}"), &other)),
@@ -327,8 +349,8 @@ impl<P: Pipe> Client<P> {
     }
 
     /// [`Self::request`] for a kind that streams no FRAMEs.
-    pub(crate) async fn request_done(&mut self, out: &[u8], tag: Tag) -> Result<Vec<u8>, Error> {
-        match self.request(out, tag).await? {
+    pub(crate) async fn request_done(&mut self, req: &Request<'_>) -> Result<Vec<u8>, Error> {
+        match self.request(req).await? {
             (frames, result) if frames.is_empty() => Ok(result),
             (frames, _) => Err(desync_msg(format!(
                 "{} FRAMEs ahead of a DONE that owes none",
@@ -337,40 +359,39 @@ impl<P: Pipe> Client<P> {
         }
     }
 
-    /// Run one exchange-shaped command (OSC_EXCHANGE, OSC_RESCUE) to its
-    /// DONE.
+    /// Run one exchange-shaped request (OSC_EXCHANGE, OSC_STREAM,
+    /// OSC_RESCUE) to its DONE.
     async fn run_exchange(
         &mut self,
-        cmd: Command<'_>,
+        req: &Request<'_>,
         guard: Duration,
-    ) -> Result<(Vec<Status>, ExchangeResult), Error> {
-        let mut out = Vec::new();
-        let tag = self.session.encode_submit(&mut out, &cmd);
-        let (frames, result) = self.request_within(&out, tag, guard).await?;
+    ) -> Result<(Vec<Status>, Exchange), Error> {
+        let (frames, result) = self.request_within(req, guard).await?;
         let statuses = frames
             .into_iter()
-            .map(|(slot, frame)| match frame[..] {
-                [id, inst, ..] => {
-                    let inst = Inst::from_byte(inst);
-                    Ok(Status {
-                        slot,
-                        id,
-                        result: inst.result(),
-                        alert: inst.alert(),
-                        payload: frame[2..].to_vec(),
-                    })
-                }
-                _ => Err(Error::Link(LinkError::Malformed)),
+            .map(|(slot, frame)| {
+                let f = OscFrame::parse(&frame).map_err(|_| LinkError::Malformed)?;
+                let inst = Inst::from_byte(f.inst);
+                Ok(Status {
+                    slot,
+                    id: f.id,
+                    result: inst.result(),
+                    alert: inst.alert(),
+                    payload: f.payload.to_vec(),
+                })
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        let x = ExchangeResult::parse(&result).ok_or(LinkError::Malformed)?;
+            .collect::<Result<Vec<_>, Error>>()?;
+        let x = Exchange::parse(&result).map_err(|_| LinkError::Malformed)?;
         Ok((statuses, x))
     }
 
     pub async fn exchange(&mut self, id: Id, inst: Inst, payload: &[u8]) -> Result<Reply, Error> {
-        let (statuses, x) = self
-            .run_exchange(Command::Exchange { id, inst, payload }, self.guard)
-            .await?;
+        let req = Request::OscExchange {
+            id: id.as_byte(),
+            inst: inst.as_byte(),
+            payload,
+        };
+        let (statuses, x) = self.run_exchange(&req, self.guard).await?;
         if matches!(x.outcome, Outcome::Timeout { .. }) && id.is_unicast() {
             self.versions.remove(&id.as_byte());
         }
@@ -384,7 +405,7 @@ impl<P: Pipe> Client<P> {
         })
     }
 
-    /// Stream-tagged exchange (TEL burst carrier): submit `inst`, then keep
+    /// OSC_STREAM (TEL burst carrier): submit `inst`, then keep
     /// collecting until the LAST-flagged frame or until `window` - the
     /// whole-burst allowance the adapter enforces - expires (the reply then
     /// carries `Outcome::Timeout`). The pipe guard stretches past `window`
@@ -398,17 +419,13 @@ impl<P: Pipe> Client<P> {
     ) -> Result<StreamReply, Error> {
         let window_us = u32::try_from(window.as_micros()).unwrap_or(u32::MAX);
         let guard = self.window_guard(window);
-        let (mut statuses, t) = self
-            .run_exchange(
-                Command::ExchangeStream {
-                    id,
-                    inst,
-                    payload,
-                    window_us,
-                },
-                guard,
-            )
-            .await?;
+        let req = Request::OscStream {
+            window_us,
+            id: id.as_byte(),
+            inst: inst.as_byte(),
+            payload,
+        };
+        let (mut statuses, t) = self.run_exchange(&req, guard).await?;
         let ack = match statuses.first() {
             Some(s) if s.result != Some(ResultCode::Stream) => Some(statuses.remove(0)),
             _ => None,
@@ -656,7 +673,7 @@ impl<P: Pipe> Client<P> {
     /// Rescue pulse; the bus controller's UART lands at 0.5M with the rescued
     /// fleet.
     pub async fn rescue(&mut self) -> Result<(), Error> {
-        self.run_exchange(Command::Rescue, self.guard).await?;
+        self.run_exchange(&Request::OscRescue, self.guard).await?;
         self.info.bps = BaudRate::RESCUE.as_hz();
         Ok(())
     }
@@ -667,62 +684,50 @@ impl<P: Pipe> Client<P> {
         self.set_bus(BusMode::Osc, rate.as_hz()).await
     }
 
-    /// SET_BUS (link sec 5): the bus mode and the adapter's rate, together.
+    /// SET_BUS (adapter-protocol sec 6): the bus mode and the adapter's
+    /// rate, together.
     pub async fn set_bus(&mut self, mode: BusMode, bps: u32) -> Result<(), Error> {
-        let mut out = Vec::new();
-        let tag = self.session.encode_set_bus(&mut out, mode, bps);
-        match self.request_done(&out, tag).await?[..] {
-            [m, b0, b1, b2, b3]
-                if m == mode.byte() && u32::from_le_bytes([b0, b1, b2, b3]) == bps =>
-            {
-                self.info.mode = m;
+        let result = self.request_done(&Request::SetBus { mode, bps }).await?;
+        match BusState::parse(&result) {
+            Ok(s) if s.mode == mode && s.bps == bps => {
+                self.info.mode = mode;
                 self.info.bps = bps;
                 Ok(())
             }
-            ref other => Err(desync_msg(format!(
+            other => Err(desync_msg(format!(
                 "SET_BUS to {mode:?} at {bps} bps answered {other:?}"
             ))),
         }
     }
 
-    /// One tinyboot frame, sent with no break (link sec 7). `window` is the
-    /// whole reply allowance in whole microseconds, saturating; zero for
-    /// [`TbExpect::None`]. The pipe guard stretches past it for this call.
-    /// `addr` is 24 bits on the wire; a wider one is refused as `MALFORMED`,
-    /// never truncated, and so is a frame whose record passes INFO
-    /// `max_request`.
+    /// One tinyboot frame, sent with no break (adapter-protocol sec 8).
+    /// `expect` carries the whole reply allowance in microseconds, at least
+    /// 1 for a reply; the pipe guard stretches past it for this call. `addr`
+    /// is 24 bits on the wire; a wider one is refused as `MALFORMED`, never
+    /// truncated, and so are a window of 0 for a reply and a frame whose
+    /// record passes INFO `max_request`.
     pub async fn tb_exchange(
         &mut self,
-        expect: TbExpect,
-        window: Duration,
+        expect: Expect,
         cmd: u8,
         addr: u32,
         flags: u8,
         data: &[u8],
     ) -> Result<TbReply, Error> {
-        if addr > 0xFF_FFFF {
-            return Err(Error::Link(LinkError::Rejected(RejectReason::Malformed)));
-        }
-        let window_us = u32::try_from(window.as_micros()).unwrap_or(u32::MAX);
-        let mut out = Vec::new();
-        let tag = self.session.encode_submit(
-            &mut out,
-            &Command::TbExchange {
-                cmd,
-                addr,
-                flags,
-                data,
-                expect,
-                window_us,
-            },
-        );
-        let guard = self.window_guard(window);
-        let (frames, result) = self.request_within(&out, tag, guard).await?;
+        let req = Request::TbExchange {
+            expect,
+            cmd,
+            addr,
+            flags,
+            data,
+        };
+        let guard = self.window_guard(Duration::from_micros(expect.window_us().into()));
+        let (frames, result) = self.request_within(&req, guard).await?;
         let frames = frames
             .into_iter()
             .map(|(slot, frame)| TbFrame::parse(slot, &frame))
             .collect::<Result<Vec<_>, _>>()?;
-        let x = ExchangeResult::parse(&result).ok_or(LinkError::Malformed)?;
+        let x = Exchange::parse(&result).map_err(|_| LinkError::Malformed)?;
         Ok(TbReply {
             frames,
             outcome: x.outcome,
@@ -735,11 +740,7 @@ impl<P: Pipe> Client<P> {
 
     /// The adapter's copy of the fleet's RESPONSE_DEADLINE register.
     pub async fn set_response_deadline(&mut self, us: u16) -> Result<(), Error> {
-        let mut out = Vec::new();
-        let tag = self
-            .session
-            .encode_submit(&mut out, &Command::SetResponseDeadline { us });
-        self.request_empty(&out, tag).await
+        self.request_empty(&Request::OscDeadline { us }).await
     }
 
     /// Drive both DUT power rails (absolute state); returns the rails'
@@ -764,30 +765,37 @@ impl<P: Pipe> Client<P> {
     }
 
     async fn rails_op(&mut self, state: u8, mask: u8) -> Result<(bool, bool), Error> {
-        let mut out = Vec::new();
-        let tag = self.session.encode_rails(&mut out, state, mask);
-        match self.request_done(&out, tag).await?[..] {
-            [state] => Ok((state & 1 != 0, state & 2 != 0)),
-            _ => Err(Error::Link(LinkError::Malformed)),
-        }
+        let result = self.request_done(&Request::Rails { state, mask }).await?;
+        let rails = RailState::parse(&result).map_err(|_| LinkError::Malformed)?;
+        Ok((rails.v3v3(), rails.v5()))
     }
 
     /// Hand the adapter to its resident bootloader; the DONE is the last
     /// record this session delivers.
     pub async fn enter_bootloader(&mut self) -> Result<(), Error> {
-        let mut out = Vec::new();
-        let tag = self.session.encode_adapter_iap(&mut out);
-        self.request_empty(&out, tag).await
+        self.request_empty(&Request::AdapterIap).await
     }
 
-    /// [`Self::request_done`] for a kind whose DONE carries no result.
-    pub(crate) async fn request_empty(&mut self, out: &[u8], tag: Tag) -> Result<(), Error> {
-        if self.request_done(out, tag).await?.is_empty() {
-            Ok(())
-        } else {
-            Err(Error::Link(LinkError::Malformed))
-        }
+    /// [`Self::request_done`] for a kind whose DONE carries no result. Bytes
+    /// a newer adapter appends are ignored (adapter-protocol sec 4).
+    pub(crate) async fn request_empty(&mut self, req: &Request<'_>) -> Result<(), Error> {
+        self.request_done(req).await.map(drop)
     }
+}
+
+/// Hands an adapter of any protocol version to its resident bootloader and
+/// returns that version. Only the stable core is used: GET_INFO, of whose
+/// INFO only the version byte is read, then ADAPTER_IAP (adapter-protocol
+/// sec 4). No feature bit is checked first, since their positions are not
+/// part of that core: an adapter without the request refuses it as
+/// `UNSUPPORTED`. The DONE is the last record the session delivers. A
+/// client already connected uses [`Client::enter_bootloader`].
+pub async fn enter_bootloader<P: Pipe>(pipe: P) -> Result<u8, Error> {
+    let mut c = Client::before_info(pipe);
+    let info = c.request_done(&Request::GetInfo).await?;
+    let version = results::version(&info).map_err(|_| LinkError::Malformed)?;
+    c.request_empty(&Request::AdapterIap).await?;
+    Ok(version)
 }
 
 fn chain_digest(reply: Reply) -> Chain {
@@ -815,8 +823,11 @@ mod tests {
 
     use futures_lite::future::block_on;
 
+    use osc_adapter_protocol::kind;
+    use osc_adapter_protocol::result::Encode;
+
     use super::*;
-    use crate::scripted::Scripted;
+    use crate::scripted::{Scripted, info};
 
     #[test]
     fn a_call_dropped_after_its_send_costs_the_next_calls_nothing() {
@@ -842,7 +853,8 @@ mod tests {
         c.set_guard(guard);
         c.pipe_mut().delay = Duration::from_millis(200);
         let window = Duration::from_millis(100);
-        let tb = block_on(c.tb_exchange(TbExpect::One, window, 2, 0, 0, &[]));
+        let one = Expect::One { window_us: 100_000 };
+        let tb = block_on(c.tb_exchange(one, 2, 0, 0, &[]));
         assert!(tb.is_ok(), "{tb:?}");
         let inst = Inst::instruction(Opcode::Write, 0);
         let stream = block_on(c.exchange_stream(Id::new(1), inst, &[0, 1, 0], window));
@@ -856,14 +868,99 @@ mod tests {
 
     #[test]
     fn an_info_with_no_tick_rate_is_malformed() {
-        let pipe = Scripted::with_info(LinkInfo {
-            ticks_per_us: 0,
-            max_request: 512,
-            ..Default::default()
-        });
+        let pipe = Scripted::with_info(info(0, 512, 512));
         assert_eq!(
             block_on(Client::connect(pipe)).err(),
             Some(Error::Link(LinkError::Malformed))
+        );
+    }
+
+    /// An old adapter's INFO starts with its features' low byte, 0x0E
+    /// here; a newer one's with a version past 1. Either way only the
+    /// GET_INFO went out.
+    #[test]
+    fn an_adapter_of_another_protocol_version_is_refused_with_both_numbers() {
+        let mut newer = [0; AdapterInfo::LEN];
+        info(1, 512, 512).encode(&mut newer).unwrap();
+        newer[0] = 2;
+        let mut older = [0u8; 49];
+        older[0] = 0x0E;
+        for (result, v) in [(&newer[..], 2), (&older[..], 14)] {
+            let pipe = Scripted::with_info_result(result);
+            let Err(Error::Link(LinkError::Desync(m))) = block_on(Client::connect(pipe)) else {
+                panic!("version {v} connected");
+            };
+            assert!(
+                m.contains(&format!("version {v},")) && m.contains("speaks version 1"),
+                "{m}"
+            );
+        }
+        let mut pipe = Scripted::with_info_result(&older);
+        let c = block_on(Client::connect(&mut pipe));
+        assert!(c.is_err());
+        assert_eq!(pipe.sent.len(), 1, "only GET_INFO went out");
+    }
+
+    /// adapter-protocol sec 4: a newer INFO with bytes past version 1's,
+    /// and a pre-version INFO of 49 bytes whose first byte is a features
+    /// byte, both reach the bootloader and give their version.
+    #[test]
+    fn an_adapter_of_any_version_enters_its_bootloader() {
+        let mut newer = [0; AdapterInfo::LEN + 8];
+        info(1, 512, 512).encode(&mut newer).unwrap();
+        newer[0] = 2;
+        let mut older = [0u8; 49];
+        older[0] = 0x0E;
+        for (result, v) in [(&newer[..], 2), (&older[..], 14)] {
+            let mut pipe = Scripted::with_info_result(result);
+            assert_eq!(block_on(enter_bootloader(&mut pipe)), Ok(v));
+            let kinds: Vec<u8> = pipe.sent.iter().map(|r| r[2]).collect();
+            assert_eq!(kinds, [kind::GET_INFO, kind::ADAPTER_IAP], "version {v}");
+        }
+    }
+
+    #[test]
+    fn an_adapter_without_the_request_refuses_the_bootloader() {
+        let mut pipe = Scripted::new();
+        pipe.refuse = Some((kind::ADAPTER_IAP, ErrorCode::Unsupported));
+        assert_eq!(
+            block_on(enter_bootloader(&mut pipe)),
+            Err(Error::Link(LinkError::Rejected(ErrorCode::Unsupported)))
+        );
+    }
+
+    /// The two records are the stable core's, byte for byte: `len` 3, the
+    /// kind, the seq, no body.
+    #[test]
+    fn the_bootloader_entry_sends_only_the_stable_core_records() {
+        let mut older = [0u8; 49];
+        older[0] = 0x0F;
+        let mut pipe = Scripted::with_info_result(&older);
+        assert_eq!(block_on(enter_bootloader(&mut pipe)), Ok(15));
+        assert_eq!(pipe.sent, [[3, 0, 0x00, 0, 0], [3, 0, 0x02, 1, 0]]);
+    }
+
+    /// adapter-protocol sec 4 and 5.1: an INFO longer than version 1's
+    /// reads its known fields, whatever its length; from INFO on, a
+    /// response past `max_response` is a lost stream.
+    #[test]
+    fn a_longer_info_is_read_and_its_max_response_bounds_what_follows() {
+        let mut result = vec![0; AdapterInfo::LEN];
+        info(1, 512, 56).encode(&mut result).unwrap();
+        result.extend_from_slice(&[0xEE; 20]);
+        let mut c = block_on(Client::connect(Scripted::with_info_result(&result))).unwrap();
+        assert_eq!((c.info().max_request, c.info().max_response), (512, 56));
+        let status = |n| status_frame(1, ResultCode::Ok, &vec![0; n]);
+        c.pipe_mut().frames.push_back(status(48));
+        assert!(
+            block_on(c.read(Id::new(1), 0, 4)).is_ok(),
+            "a 56-byte FRAME"
+        );
+        c.pipe_mut().frames.push_back(status(49));
+        assert_eq!(
+            block_on(c.read(Id::new(1), 0, 4)).err(),
+            Some(Error::Link(LinkError::Malformed)),
+            "a 57-byte FRAME"
         );
     }
 
@@ -873,11 +970,11 @@ mod tests {
         let mut c = block_on(Client::connect(Scripted::new())).unwrap();
         assert_eq!(c.info().max_request, 512);
         let tb = |c: &mut Client<Scripted>, n: usize| {
-            block_on(c.tb_exchange(TbExpect::None, Duration::ZERO, 2, 0, 0, &vec![0; n]))
+            block_on(c.tb_exchange(Expect::None, 2, 0, 0, &vec![0; n]))
         };
         assert_eq!(
             tb(&mut c, 498).err(),
-            Some(Error::Link(LinkError::Rejected(RejectReason::Malformed)))
+            Some(Error::Link(LinkError::Rejected(ErrorCode::Malformed)))
         );
         assert_eq!(c.pipe_mut().sent.len(), 1, "only GET_INFO went out");
         assert!(tb(&mut c, 497).is_ok());
@@ -887,16 +984,11 @@ mod tests {
 
     #[test]
     fn a_record_too_long_for_its_len_field_is_refused_unsent() {
-        let mut c = block_on(Client::connect(Scripted::with_info(LinkInfo {
-            ticks_per_us: 1,
-            max_request: u16::MAX,
-            ..Default::default()
-        })))
-        .unwrap();
+        let mut c = block_on(Client::connect(Scripted::with_info(info(1, u16::MAX, 512)))).unwrap();
         let data = vec![0u8; 65536 - 3 - 11 + 5];
         assert_eq!(
-            block_on(c.tb_exchange(TbExpect::None, Duration::ZERO, 2, 0, 0, &data)).err(),
-            Some(Error::Link(LinkError::Rejected(RejectReason::Malformed)))
+            block_on(c.tb_exchange(Expect::None, 2, 0, 0, &data)).err(),
+            Some(Error::Link(LinkError::Rejected(ErrorCode::Malformed)))
         );
         assert_eq!(c.pipe_mut().sent.len(), 1, "only GET_INFO went out");
     }
@@ -957,7 +1049,7 @@ mod tests {
     }
 
     #[test]
-    fn tb_frame_parses_the_link_body() {
+    fn tb_frame_parses_the_frame_body() {
         assert_eq!(
             TbFrame::parse(2, &[3, 1, 0x00, 0x04, 0x08, 0x01, 0xDE, 0xAD]),
             Ok(TbFrame {

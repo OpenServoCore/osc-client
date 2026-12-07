@@ -1,9 +1,9 @@
-//! The fake adapter: the production LinkServer + BusController over the DES
+//! The fake adapter: the production ProtocolServer + BusController over the DES
 //! sim with production servo stacks, behind the [`Pipe`] trait. Full-stack
 //! CI with no hardware; time is sim time, so every engine window resolves
 //! instantly and deterministically.
 
-use osc_adapter_link::record::OSC_EXCHANGE;
+use osc_adapter_protocol::kind;
 use osc_integration::sim::{RamStore, Sim, WireFrame};
 use osc_protocol::wire::{Id, UID_LEN};
 use osc_servo_abi::baud::BaudRate;
@@ -188,7 +188,7 @@ impl FakePipe {
     pub fn new(rate: BaudRate, servo_ids: &[u8]) -> Self {
         let mut sim = Sim::new(rate);
         sim.attach_bus_controller();
-        sim.attach_link();
+        sim.attach_adapter();
         for &id in servo_ids {
             // One store per servo, leaked: the sim wants `&'static`, and a
             // fake fleet lives as long as the client that owns it, so the
@@ -222,7 +222,7 @@ impl FakePipe {
     /// The next read ends after `at` bytes, as a host read does at a short
     /// packet, and the bytes past it come with the read after. The adapter
     /// sends such a packet where its IN queue wraps, at any record boundary
-    /// (link sec 8.1). A cut inside a record stands for any other place a
+    /// (adapter-protocol sec 11.2). A cut inside a record stands for any other place a
     /// transfer may end.
     pub fn cut_next_read(&mut self, at: usize) {
         self.cut = Some(at);
@@ -311,9 +311,9 @@ impl FakePipe {
     }
 
     /// The host closes and reopens the adapter: every open configures it,
-    /// which starts a fresh link session (see `Sim::link_reopen`).
+    /// which starts a fresh session (see `Sim::adapter_reopen`).
     pub fn reopen(&mut self) {
-        self.sim.link_reopen();
+        self.sim.adapter_reopen();
     }
 
     /// Drain the wire frames recorded across every `send`'s sim run -
@@ -326,16 +326,23 @@ impl FakePipe {
 impl Pipe for FakePipe {
     async fn send(&mut self, bytes: &[u8]) -> Result<(), PipeError> {
         let mut lost;
-        let bytes = match bytes {
-            [_, _, OSC_EXCHANGE, _, _, _, id, ..] if self.lose > 0 && Id::new(*id).is_unicast() => {
+        // Where the request's osc id sits: after the header, and after
+        // `window_us` in OSC_STREAM.
+        let id_at = match bytes.get(2) {
+            Some(&kind::OSC_EXCHANGE) => Some(5),
+            Some(&kind::OSC_STREAM) => Some(9),
+            _ => None,
+        };
+        let bytes = match id_at.and_then(|at| Some((at, *bytes.get(at)?))) {
+            Some((at, id)) if self.lose > 0 && Id::new(id).is_unicast() => {
                 self.lose -= 1;
                 lost = bytes.to_vec();
-                lost[6] = self.deaf;
+                lost[at] = self.deaf;
                 &lost[..]
             }
             _ => bytes,
         };
-        self.sim.link_send(bytes);
+        self.sim.adapter_send(bytes);
         // Play the whole exchange out; records accumulate for recv.
         self.frames.extend(self.sim.run());
         self.publish_therm();
@@ -344,7 +351,7 @@ impl Pipe for FakePipe {
 
     async fn recv(&mut self) -> Result<Vec<u8>, PipeError> {
         let mut out = std::mem::take(&mut self.held);
-        out.extend(self.sim.link_recv());
+        out.extend(self.sim.adapter_recv());
         if let Some(at) = self.cut.take().filter(|&at| at < out.len()) {
             self.held = out.split_off(at);
         }

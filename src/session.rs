@@ -1,34 +1,25 @@
-//! Sans-io session: record framing over the pipe's byte stream, both
-//! directions (link sec 3). Encoders reuse `osc_adapter_link::record`'s
-//! vocabulary (the wire truth); this module owns the decode direction the
-//! adapter never needs. One bus request is outstanding at a time by link
-//! contract; the seq makes any adapter/pipe disagreement loud.
+//! Sans-io session: requests onto the pipe's byte stream and response
+//! records off it (adapter-protocol sec 3), with the crate's codec. It hands
+//! out the seq numbers and keeps the bytes of a record not yet whole. One
+//! bus request is outstanding at a time (adapter-protocol sec 3.2); the seq
+//! makes any adapter or pipe disagreement loud.
 
-use osc_adapter_link::record as rec;
-use osc_adapter_link::request::{Command, TbExpect};
+use osc_adapter_protocol::envelope::{self, SEQ_NONE};
+use osc_adapter_protocol::request::Request;
+use osc_adapter_protocol::response::Response;
+use osc_adapter_protocol::{EncodeError, code::ErrorCode};
 
 use crate::error::LinkError;
 
-/// GET_INFO's result (link sec 4.1).
-pub use osc_adapter_link::record::Info as LinkInfo;
+/// GET_INFO's result (adapter-protocol sec 5.1).
+pub use osc_adapter_protocol::result::Info as AdapterInfo;
 
-/// The bus mode SET_BUS names (link sec 5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BusMode {
-    Osc,
-    Tinyboot,
-}
+/// The longest record the session reads before INFO names the adapter's
+/// `max_response`: its own buffer grows to any record `len` can count
+/// (adapter-protocol sec 5.1).
+const OWN_MAX_RESPONSE: usize = 2 + u16::MAX as usize;
 
-impl BusMode {
-    pub fn byte(self) -> u8 {
-        match self {
-            BusMode::Osc => rec::MODE_OSC,
-            BusMode::Tinyboot => rec::MODE_TINYBOOT,
-        }
-    }
-}
-
-/// What an encoder sent: the seq its responses carry and the kind its
+/// What a request was sent as: the seq its responses carry and the kind its
 /// DONE must echo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tag {
@@ -36,17 +27,20 @@ pub struct Tag {
     pub kind: u8,
 }
 
-/// One decoded response record (link sec 3.2).
+/// One response record, owned (adapter-protocol sec 3.3). A response kind
+/// the crate does not know is skipped and never shows up here
+/// (adapter-protocol sec 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Record {
     Frame { seq: u16, slot: u8, bytes: Vec<u8> },
     Done { seq: u16, kind: u8, result: Vec<u8> },
-    Error { seq: u16, kind: u8, code: u8 },
+    Error { seq: u16, kind: u8, code: ErrorCode },
 }
 
 pub struct Session {
     rx: Vec<u8>,
     next_seq: u16,
+    max_response: usize,
 }
 
 impl Default for Session {
@@ -60,101 +54,38 @@ impl Session {
         Self {
             rx: Vec::new(),
             next_seq: 0,
+            max_response: OWN_MAX_RESPONSE,
         }
     }
 
-    /// Append one request record onto `out`, under a fresh seq.
-    fn request(&mut self, out: &mut Vec<u8>, kind: u8, body: &[u8]) -> Tag {
+    /// Append `req` as one record onto `out`, under a fresh seq.
+    ///
+    /// # Errors
+    ///
+    /// The crate's refusal of a field out of range or a record past 65537
+    /// bytes; nothing is appended and no seq is used.
+    pub fn encode(&mut self, out: &mut Vec<u8>, req: &Request<'_>) -> Result<Tag, EncodeError> {
         let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
-        if self.next_seq == rec::SEQ_NONE {
-            self.next_seq = 0;
+        let at = out.len();
+        out.resize(at + req.encoded_len(), 0);
+        if let Err(e) = req.encode(&mut out[at..], seq) {
+            out.truncate(at);
+            return Err(e);
         }
-        // A body too long for `len` saturates it: no adapter takes a record
-        // that long, so it is refused whole, never read as a shorter one.
-        let len = u16::try_from(rec::HEADER - 2 + body.len()).unwrap_or(u16::MAX);
-        out.extend_from_slice(&len.to_le_bytes());
-        out.push(kind);
-        out.extend_from_slice(&seq.to_le_bytes());
-        out.extend_from_slice(body);
-        Tag { seq, kind }
-    }
-
-    pub fn encode_get_info(&mut self, out: &mut Vec<u8>) -> Tag {
-        self.request(out, rec::GET_INFO, &[])
-    }
-
-    pub fn encode_adapter_iap(&mut self, out: &mut Vec<u8>) -> Tag {
-        self.request(out, rec::ADAPTER_IAP, &[])
-    }
-
-    /// `mask` selects which rails the state byte applies to (bit0 = 3V3,
-    /// bit1 = 5V); mask 0 reads the state back without driving anything.
-    pub fn encode_rails(&mut self, out: &mut Vec<u8>, state: u8, mask: u8) -> Tag {
-        self.request(out, rec::RAILS, &[state, mask])
-    }
-
-    pub fn encode_set_bus(&mut self, out: &mut Vec<u8>, mode: BusMode, bps: u32) -> Tag {
-        let mut body = vec![mode.byte()];
-        body.extend_from_slice(&bps.to_le_bytes());
-        self.request(out, rec::SET_BUS, &body)
-    }
-
-    /// Encode an engine command as its bus request.
-    pub fn encode_submit(&mut self, out: &mut Vec<u8>, cmd: &Command<'_>) -> Tag {
-        let exchange = |flags: u8, id: u8, inst: u8, window_us: u32, payload: &[u8]| {
-            let mut body = vec![flags, id, inst];
-            body.extend_from_slice(&window_us.to_le_bytes());
-            body.extend_from_slice(payload);
-            body
+        self.next_seq = match seq.wrapping_add(1) {
+            SEQ_NONE => 0,
+            s => s,
         };
-        match cmd {
-            Command::Exchange { id, inst, payload } => {
-                let body = exchange(0, id.as_byte(), inst.as_byte(), 0, payload);
-                self.request(out, rec::OSC_EXCHANGE, &body)
-            }
-            Command::ExchangeStream {
-                id,
-                inst,
-                payload,
-                window_us,
-            } => {
-                let body = exchange(
-                    rec::EXCHANGE_STREAM,
-                    id.as_byte(),
-                    inst.as_byte(),
-                    *window_us,
-                    payload,
-                );
-                self.request(out, rec::OSC_EXCHANGE, &body)
-            }
-            Command::Rescue => self.request(out, rec::OSC_RESCUE, &[]),
-            Command::BusBaud { bps } => self.encode_set_bus(out, BusMode::Osc, *bps),
-            Command::SetResponseDeadline { us } => {
-                self.request(out, rec::OSC_DEADLINE, &us.to_le_bytes())
-            }
-            Command::TbExchange {
-                cmd,
-                addr,
-                flags,
-                data,
-                expect,
-                window_us,
-            } => {
-                let expect = match expect {
-                    TbExpect::None => rec::EXPECT_NONE,
-                    TbExpect::One => rec::EXPECT_ONE,
-                    TbExpect::Collect => rec::EXPECT_COLLECT,
-                };
-                let mut body = vec![expect];
-                body.extend_from_slice(&window_us.to_le_bytes());
-                body.push(*cmd);
-                body.extend_from_slice(&addr.to_le_bytes()[..3]);
-                body.push(*flags);
-                body.extend_from_slice(data);
-                self.request(out, rec::TB_EXCHANGE, &body)
-            }
-        }
+        Ok(Tag {
+            seq,
+            kind: req.kind(),
+        })
+    }
+
+    /// The adapter's INFO `max_response`: a longer response record from here
+    /// on means the stream is lost (adapter-protocol sec 3.5).
+    pub fn set_max_response(&mut self, max: u16) {
+        self.max_response = usize::from(max);
     }
 
     /// Feed a delivered chunk into the reassembly buffer.
@@ -162,100 +93,49 @@ impl Session {
         self.rx.extend_from_slice(chunk);
     }
 
-    /// Pop the next complete record, if one has fully arrived.
+    /// Pop the next complete response record, if one has fully arrived.
+    ///
+    /// # Errors
+    ///
+    /// [`LinkError::Malformed`] for a `len` below 3 or past `max_response`,
+    /// a request kind, or a FRAME, DONE or ERROR shorter than its layout.
     pub fn next_record(&mut self) -> Result<Option<Record>, LinkError> {
-        if self.rx.len() < 2 {
-            return Ok(None);
+        loop {
+            let Some((rec, used)) =
+                envelope::split(&self.rx, self.max_response).map_err(|_| LinkError::Malformed)?
+            else {
+                return Ok(None);
+            };
+            let seq = rec.seq;
+            let record = match Response::parse(&rec).map_err(|_| LinkError::Malformed)? {
+                Response::Frame { slot, frame } => Some(Record::Frame {
+                    seq,
+                    slot,
+                    bytes: frame.to_vec(),
+                }),
+                Response::Done { kind, result } => Some(Record::Done {
+                    seq,
+                    kind,
+                    result: result.to_vec(),
+                }),
+                Response::Error { kind, code } => Some(Record::Error { seq, kind, code }),
+                _ => None,
+            };
+            self.rx.drain(..used);
+            if let Some(record) = record {
+                return Ok(Some(record));
+            }
         }
-        let len = u16::from_le_bytes([self.rx[0], self.rx[1]]) as usize;
-        if len < rec::HEADER - 2 {
-            return Err(LinkError::Malformed);
-        }
-        if self.rx.len() < 2 + len {
-            return Ok(None);
-        }
-        let record = decode(&self.rx[2..2 + len])?;
-        self.rx.drain(..2 + len);
-        Ok(Some(record))
     }
 }
-
-/// The instrument kinds (link sec 9), `bench` only.
-#[cfg(feature = "bench")]
-impl Session {
-    pub fn encode_wire_send(&mut self, out: &mut Vec<u8>, bytes: &[u8]) -> Tag {
-        self.request(out, rec::WIRE_SEND, bytes)
-    }
-
-    /// Encode a wire burst; `stream` is the `[len(1) bytes]+` frame train.
-    pub fn encode_wire_burst(&mut self, out: &mut Vec<u8>, stream: &[u8]) -> Tag {
-        self.request(out, rec::WIRE_BURST, stream)
-    }
-
-    pub fn encode_wire_pulse(&mut self, out: &mut Vec<u8>, us: u16) -> Tag {
-        self.request(out, rec::WIRE_PULSE, &us.to_le_bytes())
-    }
-
-    /// Encode a break train: announce frame + `breaks` bare law breaks
-    /// `gap_us` apart on the adapter's deadline grid.
-    pub fn encode_wire_train(
-        &mut self,
-        out: &mut Vec<u8>,
-        announce: &[u8],
-        gap_us: u16,
-        breaks: u8,
-    ) -> Tag {
-        let mut body = gap_us.to_le_bytes().to_vec();
-        body.push(breaks);
-        body.extend_from_slice(announce);
-        self.request(out, rec::WIRE_TRAIN, &body)
-    }
-
-    pub fn encode_wire_baud(&mut self, out: &mut Vec<u8>, bps: u32) -> Tag {
-        self.request(out, rec::WIRE_BAUD, &bps.to_le_bytes())
-    }
-
-    pub fn encode_edge_drain(&mut self, out: &mut Vec<u8>, max: u8) -> Tag {
-        self.request(out, rec::EDGE_DRAIN, &[max])
-    }
-
-    pub fn encode_capture_reset(&mut self, out: &mut Vec<u8>) -> Tag {
-        self.request(out, rec::CAPTURE_RESET, &[])
-    }
-
-    pub fn encode_adapter_panic(&mut self, out: &mut Vec<u8>) -> Tag {
-        self.request(out, rec::ADAPTER_PANIC, &[])
-    }
-}
-
-/// `r` is everything after `len`, at least kind and seq.
-fn decode(r: &[u8]) -> Result<Record, LinkError> {
-    let seq = u16::from_le_bytes([r[1], r[2]]);
-    Ok(match (r[0], &r[rec::HEADER - 2..]) {
-        (rec::FRAME, [slot, bytes @ ..]) => Record::Frame {
-            seq,
-            slot: *slot,
-            bytes: bytes.to_vec(),
-        },
-        (rec::DONE, [kind, result @ ..]) => Record::Done {
-            seq,
-            kind: *kind,
-            result: result.to_vec(),
-        },
-        (rec::ERROR, &[kind, code]) => Record::Error { seq, kind, code },
-        _ => return Err(LinkError::Malformed),
-    })
-}
-
-// Re-exported so callers can name the submit vocabulary without a direct
-// osc-bus-controller dep.
-pub use osc_adapter_link::request::Command as EngineCommand;
 
 #[cfg(test)]
 mod tests {
-    use osc_adapter_link::record::ExchangeResult;
-    use osc_adapter_link::request::Outcome;
-    use osc_protocol::wire::{Id, Inst, Opcode};
+    use osc_adapter_protocol::code::{BusMode, Expect, Outcome};
+    use osc_adapter_protocol::kind;
+    use osc_adapter_protocol::response;
+    use osc_adapter_protocol::result::Exchange;
+    use osc_protocol::wire::{Inst, Opcode};
     use osc_servo_abi::baud::BaudRate;
 
     use super::*;
@@ -269,28 +149,23 @@ mod tests {
     #[test]
     fn responses_decode() {
         let mut buf = [0u8; 64];
-        let r = ExchangeResult {
-            outcome: Outcome::Timeout { slot: 1 },
-            tick: 7,
-            frames: 12,
-            garble: 188,
-            trailing: true,
-            laps: 2,
-        };
-        let done = rec::done(&mut buf, 9, rec::OSC_EXCHANGE, |d| r.write(d))
-            .unwrap()
-            .to_vec();
-        let Ok(Some(Record::Done { seq, kind, result })) = decode_one(&done) else {
+        let mut r = Exchange::default();
+        r.outcome = Outcome::Timeout { slot: 1 };
+        r.tick = 7;
+        r.frames = 12;
+        r.garble = 188;
+        r.trailing = true;
+        r.laps = 2;
+        let n = response::done(&mut buf, 9, kind::OSC_EXCHANGE, &r).unwrap();
+        let Ok(Some(Record::Done { seq, kind, result })) = decode_one(&buf[..n]) else {
             panic!("not a DONE");
         };
-        assert_eq!((seq, kind), (9, rec::OSC_EXCHANGE));
-        assert_eq!(ExchangeResult::parse(&result), Some(r));
+        assert_eq!((seq, kind), (9, kind::OSC_EXCHANGE));
+        assert_eq!(Exchange::parse(&result), Ok(r));
 
-        let frame = rec::osc_frame(&mut buf, 3, 2, 5, 0x80, (&[1u8, 2][..]).into())
-            .unwrap()
-            .to_vec();
+        let n = response::osc_frame(&mut buf, 3, 2, 5, 0x80, (&[1u8, 2][..]).into()).unwrap();
         assert_eq!(
-            decode_one(&frame),
+            decode_one(&buf[..n]),
             Ok(Some(Record::Frame {
                 seq: 3,
                 slot: 2,
@@ -298,108 +173,141 @@ mod tests {
             }))
         );
 
-        let error = rec::error(&mut buf, 4, rec::SET_BUS, rec::ERR_BAD_RATE)
-            .unwrap()
-            .to_vec();
+        let n = response::error(&mut buf, 4, kind::SET_BUS, ErrorCode::BadRate).unwrap();
         assert_eq!(
-            decode_one(&error),
+            decode_one(&buf[..n]),
             Ok(Some(Record::Error {
                 seq: 4,
-                kind: rec::SET_BUS,
-                code: rec::ERR_BAD_RATE
+                kind: kind::SET_BUS,
+                code: ErrorCode::BadRate
             }))
         );
     }
 
     #[test]
-    fn decode_is_strict() {
+    fn decode_refuses_what_has_no_reading() {
         for bad in [
             // A request kind.
-            &[3, 0, rec::GET_INFO, 0, 0][..],
-            // An unassigned response kind.
-            &[3, 0, 0x83, 0, 0],
+            &[3, 0, kind::GET_INFO, 0, 0][..],
             // DONE without its kind, FRAME without its slot.
-            &[3, 0, rec::DONE, 0, 0],
-            &[3, 0, rec::FRAME, 0, 0],
-            // ERROR short and long.
-            &[4, 0, rec::ERROR, 0, 0, 1],
-            &[6, 0, rec::ERROR, 0, 0, 1, 2, 3],
+            &[3, 0, kind::DONE, 0, 0],
+            &[3, 0, kind::FRAME, 0, 0],
+            // ERROR without its code.
+            &[4, 0, kind::ERROR, 0, 0, 1],
             // `len` with no room for kind and seq.
-            &[2, 0, rec::DONE, 0],
+            &[2, 0, kind::DONE, 0],
         ] {
             assert_eq!(decode_one(bad), Err(LinkError::Malformed), "{bad:?}");
         }
-        assert_eq!(decode_one(&[9, 0, rec::DONE]), Ok(None), "partial");
+        assert_eq!(decode_one(&[9, 0, kind::DONE]), Ok(None), "partial");
+    }
+
+    /// adapter-protocol sec 4: a newer adapter's response kinds are skipped
+    /// by their `len`, and a longer ERROR reads its two fields.
+    #[test]
+    fn decode_skips_an_unknown_response_kind_and_reads_a_longer_error() {
+        let mut s = Session::new();
+        s.on_bytes(&[4, 0, 0x83, 0, 0, 0xAA]);
+        s.on_bytes(&[6, 0, kind::ERROR, 1, 0, kind::SET_BUS, 0x05, 0xEE, 0xEE]);
+        assert_eq!(
+            s.next_record(),
+            Ok(Some(Record::Error {
+                seq: 1,
+                kind: kind::SET_BUS,
+                code: ErrorCode::BadRate
+            }))
+        );
+        assert_eq!(s.next_record(), Ok(None));
+    }
+
+    #[test]
+    fn a_response_past_max_response_loses_the_stream() {
+        let mut buf = [0u8; 64];
+        let n = response::osc_frame(&mut buf, 0, 0, 1, 0x80, (&[0u8; 20][..]).into()).unwrap();
+        let mut s = Session::new();
+        s.on_bytes(&buf[..n]);
+        assert!(matches!(s.next_record(), Ok(Some(Record::Frame { .. }))));
+        s.set_max_response(n as u16 - 1);
+        s.on_bytes(&buf[..2]);
+        assert_eq!(s.next_record(), Err(LinkError::Malformed));
     }
 
     #[test]
     fn encoders_tag_and_frame_each_request() {
         let mut s = Session::new();
         let mut out = Vec::new();
-        let a = s.encode_get_info(&mut out);
-        let b = s.encode_submit(
-            &mut out,
-            &Command::BusBaud {
-                bps: BaudRate::B2000000.as_hz(),
-            },
-        );
-        let c = s.encode_submit(
-            &mut out,
-            &Command::Exchange {
-                id: Id::new(5),
-                inst: Inst::instruction(Opcode::Ping, 0),
-                payload: &[],
-            },
-        );
+        let a = s.encode(&mut out, &Request::GetInfo).unwrap();
+        let b = s
+            .encode(
+                &mut out,
+                &Request::SetBus {
+                    mode: BusMode::Osc,
+                    bps: BaudRate::B2000000.as_hz(),
+                },
+            )
+            .unwrap();
+        let ping = Inst::instruction(Opcode::Ping, 0).as_byte();
+        let c = s
+            .encode(
+                &mut out,
+                &Request::OscExchange {
+                    id: 5,
+                    inst: ping,
+                    payload: &[],
+                },
+            )
+            .unwrap();
         assert_eq!(
             [a, b, c],
             [
                 Tag {
                     seq: 0,
-                    kind: rec::GET_INFO
+                    kind: kind::GET_INFO
                 },
                 Tag {
                     seq: 1,
-                    kind: rec::SET_BUS
+                    kind: kind::SET_BUS
                 },
                 Tag {
                     seq: 2,
-                    kind: rec::OSC_EXCHANGE
+                    kind: kind::OSC_EXCHANGE
                 },
             ]
         );
-        let ping = Inst::instruction(Opcode::Ping, 0).as_byte();
-        let mut want = vec![3, 0, rec::GET_INFO, 0, 0];
-        want.extend_from_slice(&[8, 0, rec::SET_BUS, 1, 0, rec::MODE_OSC, 0x80, 0x84, 0x1E, 0]);
-        want.extend_from_slice(&[10, 0, rec::OSC_EXCHANGE, 2, 0, 0, 5, ping, 0, 0, 0, 0]);
+        let mut want = vec![3, 0, kind::GET_INFO, 0, 0];
+        want.extend_from_slice(&[8, 0, kind::SET_BUS, 1, 0, 0, 0x80, 0x84, 0x1E, 0]);
+        want.extend_from_slice(&[5, 0, kind::OSC_EXCHANGE, 2, 0, 5, ping]);
         assert_eq!(out, want);
     }
 
     #[test]
-    fn tb_exchange_encodes_the_link_body() {
+    fn tb_exchange_encodes_its_body() {
         let mut s = Session::new();
         let mut out = Vec::new();
-        let t = s.encode_submit(
-            &mut out,
-            &Command::TbExchange {
-                cmd: 3,
-                addr: 0x0008_0400,
-                flags: 0x01,
-                data: &[0xDE, 0xAD],
-                expect: TbExpect::Collect,
-                window_us: 0x0001_0203,
-            },
-        );
-        assert_eq!(t.kind, rec::TB_EXCHANGE);
+        let t = s
+            .encode(
+                &mut out,
+                &Request::TbExchange {
+                    expect: Expect::Collect {
+                        window_us: 0x0001_0203,
+                    },
+                    cmd: 3,
+                    addr: 0x0008_0400,
+                    flags: 0x01,
+                    data: &[0xDE, 0xAD],
+                },
+            )
+            .unwrap();
+        assert_eq!(t.kind, kind::TB_EXCHANGE);
         assert_eq!(
             out,
             [
                 15,
                 0,
-                rec::TB_EXCHANGE,
+                kind::TB_EXCHANGE,
                 0,
                 0,
-                rec::EXPECT_COLLECT,
+                2,
                 0x03,
                 0x02,
                 0x01,
@@ -419,28 +327,31 @@ mod tests {
     fn set_bus_encodes_mode_and_bps() {
         let mut s = Session::new();
         let mut out = Vec::new();
-        let a = s.encode_set_bus(&mut out, BusMode::Tinyboot, 115_200);
-        let b = s.encode_set_bus(&mut out, BusMode::Osc, 3_000_000);
-        assert_eq!((a.kind, b.kind), (rec::SET_BUS, rec::SET_BUS));
+        let set = |mode, bps| Request::SetBus { mode, bps };
+        let a = s
+            .encode(&mut out, &set(BusMode::Tinyboot, 115_200))
+            .unwrap();
+        let b = s.encode(&mut out, &set(BusMode::Osc, 3_000_000)).unwrap();
+        assert_eq!((a.kind, b.kind), (kind::SET_BUS, kind::SET_BUS));
         assert_eq!(
             out,
             [
                 8,
                 0,
-                rec::SET_BUS,
+                kind::SET_BUS,
                 0,
                 0,
-                rec::MODE_TINYBOOT,
+                1,
                 0x00,
                 0xC2,
                 0x01,
                 0x00,
                 8,
                 0,
-                rec::SET_BUS,
+                kind::SET_BUS,
                 1,
                 0,
-                rec::MODE_OSC,
+                0,
                 0xC0,
                 0xC6,
                 0x2D,
@@ -452,31 +363,29 @@ mod tests {
     /// A `len` that wrapped would name a shorter record and turn the rest of
     /// the body into records of its own.
     #[test]
-    fn a_body_past_the_len_field_does_not_wrap_it() {
+    fn a_body_past_the_len_field_is_refused_and_appends_nothing() {
         let mut s = Session::new();
-        let mut out = Vec::new();
+        let mut out = vec![0xAB];
         let data = vec![0u8; 65536 - 3 - 11 + 5];
-        s.encode_submit(
-            &mut out,
-            &Command::TbExchange {
-                cmd: 2,
-                addr: 0,
-                flags: 0,
-                data: &data,
-                expect: TbExpect::None,
-                window_us: 0,
-            },
-        );
-        assert!(out.len() - 2 > u16::MAX as usize);
-        assert_eq!(u16::from_le_bytes([out[0], out[1]]), u16::MAX);
+        let tb = Request::TbExchange {
+            expect: Expect::None,
+            cmd: 2,
+            addr: 0,
+            flags: 0,
+            data: &data,
+        };
+        assert_eq!(s.encode(&mut out, &tb), Err(EncodeError::TooLong));
+        assert_eq!(out, [0xAB]);
+        assert_eq!(s.encode(&mut out, &Request::GetInfo).map(|t| t.seq), Ok(0));
     }
 
     #[test]
     fn seq_skips_seq_none() {
         let mut s = Session::new();
-        s.next_seq = rec::SEQ_NONE - 1;
+        s.next_seq = SEQ_NONE - 1;
         let mut out = Vec::new();
-        assert_eq!(s.encode_get_info(&mut out).seq, rec::SEQ_NONE - 1);
-        assert_eq!(s.encode_get_info(&mut out).seq, 0);
+        let mut info = || s.encode(&mut out, &Request::GetInfo).map(|t| t.seq);
+        assert_eq!(info(), Ok(SEQ_NONE - 1));
+        assert_eq!(info(), Ok(0));
     }
 }

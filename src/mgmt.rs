@@ -419,7 +419,7 @@ async fn ping_sweep<P: Pipe>(c: &mut Client<P>, ids: &[Id]) -> Result<Vec<(Id, b
 }
 
 fn expect_ok_from(reply: &Reply, id: Id) -> Result<(), Error> {
-    use osc_adapter_link::request::Outcome;
+    use osc_adapter_protocol::code::Outcome;
     if let Outcome::Timeout { slot } = reply.outcome {
         return Err(Error::Timeout { slot });
     }

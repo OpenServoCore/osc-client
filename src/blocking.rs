@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use futures_lite::future::block_on;
-use osc_adapter_link::request::TbExpect;
+use osc_adapter_protocol::code::{BusMode, Expect};
 use osc_protocol::wire::{Id, Inst};
 use osc_servo_abi::baud::BaudRate;
 
@@ -21,19 +21,23 @@ use crate::error::Error;
 use crate::mgmt::{self, CalTrace, Found, Uid};
 use crate::pipe::Pipe;
 use crate::pos_lut::{self, PosLut};
-use crate::session::{BusMode, LinkInfo};
+use crate::session::AdapterInfo;
 use crate::store_state::{self, StoreState};
-#[cfg(feature = "bench")]
+#[cfg(feature = "instrument")]
 use crate::wire::EdgeDrain;
 
 pub struct Client<P: Pipe>(crate::Client<P>);
+
+pub fn enter_bootloader<P: Pipe>(pipe: P) -> Result<u8, Error> {
+    block_on(crate::enter_bootloader(pipe))
+}
 
 impl<P: Pipe> Client<P> {
     pub fn connect(pipe: P) -> Result<Self, Error> {
         Ok(Self(block_on(crate::Client::connect(pipe))?))
     }
 
-    pub fn info(&self) -> LinkInfo {
+    pub fn info(&self) -> AdapterInfo {
         self.0.info()
     }
 
@@ -137,14 +141,13 @@ impl<P: Pipe> Client<P> {
 
     pub fn tb_exchange(
         &mut self,
-        expect: TbExpect,
-        window: Duration,
+        expect: Expect,
         cmd: u8,
         addr: u32,
         flags: u8,
         data: &[u8],
     ) -> Result<TbReply, Error> {
-        block_on(self.0.tb_exchange(expect, window, cmd, addr, flags, data))
+        block_on(self.0.tb_exchange(expect, cmd, addr, flags, data))
     }
 
     pub fn set_response_deadline(&mut self, us: u16) -> Result<(), Error> {
@@ -375,7 +378,7 @@ impl<P: Pipe> Client<P> {
     }
 }
 
-#[cfg(feature = "bench")]
+#[cfg(feature = "instrument")]
 impl<P: Pipe> Client<P> {
     pub fn wire_send(&mut self, bytes: &[u8]) -> Result<u32, Error> {
         block_on(self.0.wire_send(bytes))

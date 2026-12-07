@@ -1,4 +1,4 @@
-//! tinyboot commands over TB_EXCHANGE (link sec 7), typed both ways. The
+//! tinyboot commands over TB_EXCHANGE (adapter-protocol sec 8), typed both ways. The
 //! bus must already be in tinyboot mode ([`Client::set_bus`]). `select`
 //! addresses the fleet; every other command reaches only the device the
 //! last `select` left selected.
@@ -6,7 +6,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use osc_adapter_link::request::{Outcome, TbExpect};
+use osc_adapter_protocol::code::{ErrorCode, Expect, Outcome};
 use osc_servo_abi::device;
 use tinyboot_protocol::crc::{CRC_INIT, crc16};
 use tinyboot_protocol::{COMPAT_UNSET, EraseData, InfoData, VerifyData};
@@ -20,7 +20,7 @@ pub use update::{
 };
 
 use crate::client::{Client, TbFrame, TbReply, desync_msg};
-use crate::error::{Error, LinkError, RejectReason};
+use crate::error::{Error, LinkError};
 use crate::pipe::Pipe;
 
 /// The devices a `select` drew: each clean reply's id, as the device sent
@@ -62,13 +62,13 @@ pub async fn select<P: Pipe>(
     bits: u8,
 ) -> Result<Selected, Error> {
     let Some(prefix) = prefix.get(..bits.div_ceil(8) as usize) else {
-        return Err(Error::Link(LinkError::Rejected(RejectReason::BadPayload)));
+        return Err(Error::Link(LinkError::Rejected(ErrorCode::BadPayload)));
     };
     let mut data = vec![seed, bits];
     data.extend_from_slice(prefix);
     let window = select_window(c.info().bps, prefix.len());
     let r = c
-        .tb_exchange(TbExpect::Collect, window, Cmd::Select as u8, 0, 0, &data)
+        .tb_exchange(collect(window), Cmd::Select as u8, 0, 0, &data)
         .await?;
     selected(r)
 }
@@ -228,27 +228,13 @@ pub async fn reset_all<P: Pipe>(c: &mut Client<P>) -> Result<(), Error> {
     let bps = c.info().bps;
     let (seed, bits) = (0, 0);
     let window = select_window(bps, 0);
-    c.tb_exchange(
-        TbExpect::Collect,
-        window,
-        Cmd::Select as u8,
-        0,
-        0,
-        &[seed, bits],
-    )
-    .await?;
+    c.tb_exchange(collect(window), Cmd::Select as u8, 0, 0, &[seed, bits])
+        .await?;
     let flags = ResetFlags::empty();
     let window = reset_window(bps, flags);
-    c.tb_exchange(
-        TbExpect::Collect,
-        window,
-        Cmd::Reset as u8,
-        0,
-        flags.bits(),
-        &[],
-    )
-    .await
-    .map(drop)
+    c.tb_exchange(collect(window), Cmd::Reset as u8, 0, flags.bits(), &[])
+        .await
+        .map(drop)
 }
 
 /// A raw `.bin` app image. Its last six bytes are the tail tinyboot reads,
@@ -453,7 +439,7 @@ pub async fn install<P: Pipe>(
 /// Select the device whose full id is `uid` and no other.
 async fn select_one<P: Pipe>(c: &mut Client<P>, uid: &[u8]) -> Result<(), Error> {
     if uid.is_empty() || uid.len() as u64 > MAX_UID {
-        return Err(Error::Link(LinkError::Rejected(RejectReason::BadPayload)));
+        return Err(Error::Link(LinkError::Rejected(ErrorCode::BadPayload)));
     }
     let s = select(c, 0, uid, (uid.len() * 8) as u8).await?;
     if s.garble != 0 || s.ids.as_slice() != [uid] {
@@ -471,9 +457,28 @@ async fn one<P: Pipe>(
     data: &[u8],
 ) -> Result<TbFrame, Error> {
     only(
-        c.tb_exchange(TbExpect::One, window, cmd as u8, addr, flags, data)
-            .await?,
+        c.tb_exchange(
+            Expect::One {
+                window_us: window_us(window),
+            },
+            cmd as u8,
+            addr,
+            flags,
+            data,
+        )
+        .await?,
     )
+}
+
+/// A reply window in whole microseconds, saturating.
+fn window_us(window: Duration) -> u32 {
+    u32::try_from(window.as_micros()).unwrap_or(u32::MAX)
+}
+
+fn collect(window: Duration) -> Expect {
+    Expect::Collect {
+        window_us: window_us(window),
+    }
 }
 
 fn only(r: TbReply) -> Result<TbFrame, Error> {
@@ -679,8 +684,8 @@ mod tests {
     use super::*;
     use tinyboot_protocol::frame::{DEFAULT_PAYLOAD, Frame};
 
-    /// A reply as a device sends it, reduced to the link body (link sec
-    /// 7.1): sync, length and CRC stripped.
+    /// A reply as a device sends it, reduced to the FRAME's frame
+    /// (adapter-protocol sec 8.2): sync, length and CRC stripped.
     fn device_reply(cmd: Cmd, status: Status, addr: u32, fill: impl FnOnce(&mut Frame)) -> TbFrame {
         let mut f = Frame::<DEFAULT_PAYLOAD>::default();
         f.cmd = cmd;
@@ -693,7 +698,7 @@ mod tests {
         let n = 128 - w.len();
         let mut body = buf[2..8].to_vec();
         body.extend_from_slice(&buf[10..n - 2]);
-        TbFrame::parse(0, &body).expect("link body")
+        TbFrame::parse(0, &body).expect("frame body")
     }
 
     fn raw(f: &mut Frame, data: &[u8]) {

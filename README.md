@@ -59,17 +59,17 @@ The wasm bindings are in [osc-client-web](https://github.com/OpenServoCore/osc-c
 | `nusb` | yes | The desktop USB backend, `osc_client::nusb`. |
 | `webusb` | no | The browser backend, `osc_client::webusb`. It builds only for `wasm32`. |
 | `fake-adapter` | no | `osc_client::fake`: an adapter and servo fleet simulated in the process, for tests with no hardware. It pulls in the servo firmware core and its simulator. |
-| `bench` | no | `osc_client::wire`: the adapter's wire instrument (raw transmit and edge capture). The adapter image must have its own `bench` feature. |
+| `instrument` | no | `osc_client::wire`: the adapter's instrument requests (raw transmit and edge capture). The adapter firmware must have its own `instrument` feature. |
 
 ## Concepts
 
 **The adapter owns the timing.** Every reply window and pacing gap of the protocol runs in the adapter. The client sends one request at a time and waits for its records. The only clock of the client is a guard of 2 seconds by default (`set_guard`). The guard catches an unplugged or stuck adapter and reports `PipeError::Stalled`.
 
-**The transport is a `Pipe`.** `Client` is generic over `pipe::Pipe`. A `Pipe` is an ordered byte pipe to one adapter. `NusbPipe`, the WebUSB pipe and `FakePipe` implement it, and so can any other transport. `FakePipe::new(rate, &ids)` runs the real adapter code and real servo firmware in a simulation, with simulated time.
+**The transport is a `Pipe`.** `Client` is generic over `pipe::Pipe`. A `Pipe` carries the OSC adapter protocol to one adapter: it opens a session, then moves an ordered byte stream in each direction. The trait's documentation lists what a transport must provide. `NusbPipe`, the WebUSB pipe and `FakePipe` implement it, and so can any other transport. The USB pipes find the adapter by its vendor and product IDs and by the class of its interface. `FakePipe::new(rate, &ids)` runs the real adapter code and real servo firmware in a simulation, with simulated time.
 
 **Registers by address, names by descriptor.** Calls read and write the control table by address and length. The common registers that every servo has are constants from [osc-servo-abi](https://github.com/OpenServoCore/osc-servo-abi). The library has no built-in descriptor. For register names, the caller passes the descriptor JSON to `descriptor::Descriptor::parse`. Calls on the common register blocks first check the servo's table layout. If the servo has another layout, the call returns `Error::Layout` and the client sends nothing to the servo. Only the firmware update (`boot`) still reaches that servo.
 
-**Errors follow the protocol's layers.** `Error::Pipe` is a transport failure. `Error::Link` means the adapter refused a request, or the session lost track of the records (`LinkError::Desync`). After a desync the program must connect again. `Error::Timeout` means no servo replied in time. `Error::Servo` carries a result code other than OK. The ALERT bit on a reply is a flag on that reply. It is not an error.
+**Errors follow the protocol's layers.** `Error::Pipe` is a transport failure. `Error::Link` means the adapter refused a request, or the session lost track of the records (`LinkError::Desync`). After a desync the program must connect again. `connect` also answers `LinkError::Desync` for an adapter that speaks another version of the adapter protocol, with both version numbers. Such an adapter needs a firmware update: `enter_bootloader` hands an adapter of any version to its bootloader without a connection. `Error::Timeout` means no servo replied in time. `Error::Servo` carries a result code other than OK. The ALERT bit on a reply is a flag on that reply. It is not an error.
 
 **Changes are volatile until saved.** A write changes the table in the servo's RAM, and it is lost at the next reboot. `save` asks the servo to store its configuration. The servo decides whether it accepts. It refuses while its torque is on.
 
@@ -77,7 +77,7 @@ The wasm bindings are in [osc-client-web](https://github.com/OpenServoCore/osc-c
 
 - API documentation: `cargo doc --open`.
 - [The OSC protocol specification](https://github.com/OpenServoCore/osc-protocol/blob/main/docs/specification.md): the frames, the instructions, the management plane and the timing rules.
-- [The adapter link specification](https://github.com/OpenServoCore/osc-adapter-link/blob/main/docs/osc-adapter-link.md): sessions and records between the host and the osc-adapter.
+- [The OSC adapter protocol specification](https://github.com/OpenServoCore/osc-adapter-protocol/blob/main/docs/specification.md): sessions, records and the USB binding between the host and the osc-adapter. The [osc-adapter-protocol](https://github.com/OpenServoCore/osc-adapter-protocol) crate implements it, and osc-client re-exports it as `osc_client::protocol`.
 - [Descriptors](https://github.com/OpenServoCore/osc-servo-abi/blob/main/docs/descriptors.md): what a descriptor file holds.
 - [osc-bus](https://github.com/OpenServoCore/osc-bus): a command line tool built on this library. It is a full example of the use of the library.
 
@@ -86,8 +86,8 @@ The wasm bindings are in [osc-client-web](https://github.com/OpenServoCore/osc-c
 There is no separate contributing guide. CI runs these checks on every pull request, with nightly Rust and the `wasm32-unknown-unknown` target:
 
 - `cargo fmt --all -- --check`.
-- `cargo clippy` with `-D warnings` for each backend, and for the fake adapter with and without `bench`.
-- The tests over the fake adapter, which need no hardware: `cargo test --no-default-features --features fake-adapter`, and the same with `fake-adapter,bench`.
+- `cargo clippy` with `-D warnings` for each backend, and for the fake adapter with and without `instrument`.
+- The tests over the fake adapter, which need no hardware: `cargo test --no-default-features --features fake-adapter`, and the same with `fake-adapter,instrument`.
 
 ## License
 
