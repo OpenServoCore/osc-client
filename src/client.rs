@@ -133,6 +133,10 @@ pub struct Chain {
 /// orders of magnitude above them.
 pub const DEFAULT_GUARD: Duration = Duration::from_secs(2);
 
+/// How far a call with its own reply window holds the guard past that
+/// window: the DONE still has to cross USB once the window closes.
+const WINDOW_MARGIN: Duration = Duration::from_secs(1);
+
 pub struct Client<P: Pipe> {
     pub(crate) pipe: P,
     pub(crate) session: Session,
@@ -140,9 +144,10 @@ pub struct Client<P: Pipe> {
     pub(crate) anchor: crate::wire::EdgeAnchor,
     info: LinkInfo,
     guard: Duration,
-    /// A request sent whose terminal record was never read: its future was
-    /// dropped after the send. The next request reads its records off first.
-    outstanding: Option<Tag>,
+    /// A request sent whose terminal record was never read, and its guard:
+    /// its future was dropped after the send. The next request reads its
+    /// records off first.
+    outstanding: Option<(Tag, Duration)>,
     resend: bool,
     resent: u32,
     /// Each id's packed firmware version as its last PING or identity read
@@ -230,10 +235,15 @@ impl<P: Pipe> Client<P> {
         Duration::from_nanos(span as u64 * 1_000 / self.info.ticks_per_us as u64)
     }
 
-    async fn recv_guarded(&mut self) -> Result<Vec<u8>, Error> {
+    /// The guard for a call whose reply may take `window`.
+    fn window_guard(&self, window: Duration) -> Duration {
+        self.guard.max(window.saturating_add(WINDOW_MARGIN))
+    }
+
+    async fn recv_guarded(&mut self, guard: Duration) -> Result<Vec<u8>, Error> {
         let recv = async { Some(self.pipe.recv().await) };
         let lapse = async {
-            futures_timer::Delay::new(self.guard).await;
+            futures_timer::Delay::new(guard).await;
             None
         };
         match future::or(recv, lapse).await {
@@ -242,12 +252,12 @@ impl<P: Pipe> Client<P> {
         }
     }
 
-    pub(crate) async fn next_record(&mut self) -> Result<Record, Error> {
+    pub(crate) async fn next_record(&mut self, guard: Duration) -> Result<Record, Error> {
         loop {
             if let Some(record) = self.session.next_record()? {
                 return Ok(record);
             }
-            let chunk = self.recv_guarded().await?;
+            let chunk = self.recv_guarded(guard).await?;
             self.session.on_bytes(&chunk);
         }
     }
@@ -262,15 +272,25 @@ impl<P: Pipe> Client<P> {
         out: &[u8],
         tag: Tag,
     ) -> Result<(Vec<(u8, Vec<u8>)>, Vec<u8>), Error> {
+        self.request_within(out, tag, self.guard).await
+    }
+
+    /// [`Self::request`] under `guard` in place of the client's own.
+    async fn request_within(
+        &mut self,
+        out: &[u8],
+        tag: Tag,
+        guard: Duration,
+    ) -> Result<(Vec<(u8, Vec<u8>)>, Vec<u8>), Error> {
         if out.len() > self.info.max_request as usize {
             return Err(Error::Link(LinkError::Rejected(RejectReason::Malformed)));
         }
         self.read_off_outstanding().await?;
         self.pipe.send(out).await?;
-        self.outstanding = Some(tag);
+        self.outstanding = Some((tag, guard));
         let mut frames = Vec::new();
         loop {
-            match self.next_record().await? {
+            match self.next_record(guard).await? {
                 Record::Frame { seq, slot, bytes } if seq == tag.seq => frames.push((slot, bytes)),
                 Record::Done { seq, kind, result } if seq == tag.seq && kind == tag.kind => {
                     self.outstanding = None;
@@ -293,8 +313,8 @@ impl<P: Pipe> Client<P> {
     /// Discard the records of a request dropped after its send, up to and
     /// including its DONE or ERROR.
     async fn read_off_outstanding(&mut self) -> Result<(), Error> {
-        while let Some(tag) = self.outstanding {
-            match self.next_record().await? {
+        while let Some((tag, guard)) = self.outstanding {
+            match self.next_record(guard).await? {
                 Record::Frame { seq, .. } if seq == tag.seq => {}
                 Record::Done { seq, .. } if seq == tag.seq => self.outstanding = None,
                 Record::Error { seq, .. } if seq == tag.seq || seq == rec::SEQ_NONE => {
@@ -322,10 +342,11 @@ impl<P: Pipe> Client<P> {
     async fn run_exchange(
         &mut self,
         cmd: Command<'_>,
+        guard: Duration,
     ) -> Result<(Vec<Status>, ExchangeResult), Error> {
         let mut out = Vec::new();
         let tag = self.session.encode_submit(&mut out, &cmd);
-        let (frames, result) = self.request(&out, tag).await?;
+        let (frames, result) = self.request_within(&out, tag, guard).await?;
         let statuses = frames
             .into_iter()
             .map(|(slot, frame)| match frame[..] {
@@ -348,7 +369,7 @@ impl<P: Pipe> Client<P> {
 
     pub async fn exchange(&mut self, id: Id, inst: Inst, payload: &[u8]) -> Result<Reply, Error> {
         let (statuses, x) = self
-            .run_exchange(Command::Exchange { id, inst, payload })
+            .run_exchange(Command::Exchange { id, inst, payload }, self.guard)
             .await?;
         if matches!(x.outcome, Outcome::Timeout { .. }) && id.is_unicast() {
             self.versions.remove(&id.as_byte());
@@ -366,8 +387,8 @@ impl<P: Pipe> Client<P> {
     /// Stream-tagged exchange (TEL burst carrier): submit `inst`, then keep
     /// collecting until the LAST-flagged frame or until `window` - the
     /// whole-burst allowance the adapter enforces - expires (the reply then
-    /// carries `Outcome::Timeout`). The pipe guard must exceed `window` for
-    /// a burst that goes quiet mid-stream ([`Client::set_guard`]).
+    /// carries `Outcome::Timeout`). The pipe guard stretches past `window`
+    /// for this call, so a burst that goes quiet mid-stream is waited out.
     pub async fn exchange_stream(
         &mut self,
         id: Id,
@@ -376,13 +397,17 @@ impl<P: Pipe> Client<P> {
         window: Duration,
     ) -> Result<StreamReply, Error> {
         let window_us = u32::try_from(window.as_micros()).unwrap_or(u32::MAX);
+        let guard = self.window_guard(window);
         let (mut statuses, t) = self
-            .run_exchange(Command::ExchangeStream {
-                id,
-                inst,
-                payload,
-                window_us,
-            })
+            .run_exchange(
+                Command::ExchangeStream {
+                    id,
+                    inst,
+                    payload,
+                    window_us,
+                },
+                guard,
+            )
             .await?;
         let ack = match statuses.first() {
             Some(s) if s.result != Some(ResultCode::Stream) => Some(statuses.remove(0)),
@@ -622,7 +647,7 @@ impl<P: Pipe> Client<P> {
     /// Rescue pulse; the bus controller's UART lands at 0.5M with the rescued
     /// fleet.
     pub async fn rescue(&mut self) -> Result<(), Error> {
-        self.run_exchange(Command::Rescue).await?;
+        self.run_exchange(Command::Rescue, self.guard).await?;
         self.info.bps = BaudRate::RESCUE.as_hz();
         Ok(())
     }
@@ -653,9 +678,10 @@ impl<P: Pipe> Client<P> {
 
     /// One tinyboot frame, sent with no break (link sec 7). `window` is the
     /// whole reply allowance in whole microseconds, saturating; zero for
-    /// [`TbExpect::None`]. The pipe guard must exceed it. `addr` is 24 bits
-    /// on the wire; a wider one is refused as `MALFORMED`, never truncated,
-    /// and so is a frame whose record passes INFO `max_request`.
+    /// [`TbExpect::None`]. The pipe guard stretches past it for this call.
+    /// `addr` is 24 bits on the wire; a wider one is refused as `MALFORMED`,
+    /// never truncated, and so is a frame whose record passes INFO
+    /// `max_request`.
     pub async fn tb_exchange(
         &mut self,
         expect: TbExpect,
@@ -681,7 +707,8 @@ impl<P: Pipe> Client<P> {
                 window_us,
             },
         );
-        let (frames, result) = self.request(&out, tag).await?;
+        let guard = self.window_guard(window);
+        let (frames, result) = self.request_within(&out, tag, guard).await?;
         let frames = frames
             .into_iter()
             .map(|(slot, frame)| TbFrame::parse(slot, &frame))
@@ -795,6 +822,27 @@ mod tests {
             assert_eq!(block_on(c.set_bus(BusMode::Osc, 2_000_000)), Ok(()));
         }
         assert_eq!(c.pipe_mut().replies_left(), 0);
+    }
+
+    /// Replies held back 200 ms: past the 50 ms guard, inside a 100 ms
+    /// window plus its margin.
+    #[test]
+    fn a_reply_window_longer_than_the_guard_is_waited_out() {
+        let mut c = block_on(Client::connect(Scripted::new())).unwrap();
+        let guard = Duration::from_millis(50);
+        c.set_guard(guard);
+        c.pipe_mut().delay = Duration::from_millis(200);
+        let window = Duration::from_millis(100);
+        let tb = block_on(c.tb_exchange(TbExpect::One, window, 2, 0, 0, &[]));
+        assert!(tb.is_ok(), "{tb:?}");
+        let inst = Inst::instruction(Opcode::Write, 0);
+        let stream = block_on(c.exchange_stream(Id::new(1), inst, &[0, 1, 0], window));
+        assert!(stream.is_ok(), "{stream:?}");
+        assert_eq!(c.guard(), guard);
+        assert_eq!(
+            block_on(c.set_bus(BusMode::Osc, 1_000_000)),
+            Err(Error::Pipe(PipeError::Stalled))
+        );
     }
 
     #[test]
