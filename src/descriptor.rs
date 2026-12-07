@@ -8,6 +8,7 @@
 use std::fmt;
 
 use serde::Deserialize;
+use serde::de::Error as _;
 
 use osc_servo_abi::version::unpack_version;
 
@@ -91,10 +92,31 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 impl Descriptor {
+    /// Refuses a format other than [`FORMAT`], a field width its kind
+    /// cannot code and a field that ends past `table_size`.
     pub fn parse(json: &str) -> Result<Self, ParseError> {
         let d: Descriptor = serde_json::from_str(json).map_err(ParseError::Json)?;
         if d.format != FORMAT {
             return Err(ParseError::Format(d.format));
+        }
+        for f in &d.fields {
+            let codes = match f.kind {
+                Kind::Uint | Kind::Int | Kind::Enum => matches!(f.width, 1 | 2 | 4),
+                Kind::Bool => f.width == 1,
+                Kind::Bytes => f.width > 0,
+            };
+            let msg = if !codes {
+                format!("field {}: width {} for kind {:?}", f.name, f.width, f.kind)
+            } else if f
+                .addr
+                .checked_add(f.width)
+                .is_none_or(|end| end > d.table_size)
+            {
+                format!("field {}: ends past table_size {}", f.name, d.table_size)
+            } else {
+                continue;
+            };
+            return Err(ParseError::Json(serde_json::Error::custom(msg)));
         }
         Ok(d)
     }
@@ -378,6 +400,69 @@ mod tests {
             Err(ParseError::Format(1))
         ));
         assert!(matches!(Descriptor::parse("{"), Err(ParseError::Json(_))));
+    }
+
+    fn one_field(
+        table_size: u16,
+        addr: u16,
+        width: u16,
+        kind: &str,
+    ) -> Result<Descriptor, ParseError> {
+        Descriptor::parse(&format!(
+            r#"{{"format": 2, "model": "x", "model_number": 1, "firmware_major": 0,
+                "firmware_minor": 1, "table_size": {table_size}, "fields": [{{"name": "f",
+                "addr": {addr}, "width": {width}, "access": "rw", "kind": "{kind}"}}]}}"#
+        ))
+    }
+
+    #[test]
+    fn a_field_past_the_table_is_a_parse_error() {
+        assert!(matches!(
+            one_field(0, 65535, 2, "uint"),
+            Err(ParseError::Json(_))
+        ));
+        assert!(matches!(
+            one_field(1024, 1023, 2, "uint"),
+            Err(ParseError::Json(_))
+        ));
+        assert!(matches!(
+            one_field(65535, 65535, 1, "bool"),
+            Err(ParseError::Json(_))
+        ));
+        let d = one_field(1024, 1022, 2, "uint").unwrap();
+        assert_eq!(d.field("f").unwrap().end(), 1024);
+    }
+
+    #[test]
+    fn a_width_its_kind_cannot_code_is_a_parse_error() {
+        for (kind, width) in [
+            ("uint", 3),
+            ("int", 8),
+            ("enum", 0),
+            ("bool", 2),
+            ("bytes", 0),
+        ] {
+            assert!(
+                matches!(one_field(1024, 0, width, kind), Err(ParseError::Json(_))),
+                "{kind} {width}"
+            );
+        }
+        for (kind, width) in [
+            ("uint", 4),
+            ("int", 2),
+            ("enum", 1),
+            ("bool", 1),
+            ("bytes", 240),
+        ] {
+            assert!(one_field(1024, 0, width, kind).is_ok(), "{kind} {width}");
+        }
+    }
+
+    #[test]
+    fn every_shipped_descriptor_parses() {
+        for json in osc_servo_abi::descriptors::ALL {
+            Descriptor::parse(json).unwrap();
+        }
     }
 
     #[test]

@@ -1534,6 +1534,31 @@ fn seeded_servo_boots_identified_and_saved() {
     assert_eq!(s.refused_modes, ["Current", "Velocity", "Position"]);
 }
 
+/// A descriptor edited after `parse` (its fields are public) answers an
+/// error, never a panic: a field below the span read, a field past the
+/// address space.
+#[test]
+fn store_state_answers_an_error_for_a_hand_built_descriptor() {
+    let mut c = fleet(&[1]);
+    let mut below = descriptor();
+    for f in &mut below.fields {
+        if f.name == "refused_modes" {
+            f.addr = 0;
+        }
+    }
+    let r = c.store_state(Id::new(1), &below);
+    assert!(matches!(r, Err(Error::Link(LinkError::Desync(_)))), "{r:?}");
+    let mut past = descriptor();
+    for f in &mut past.fields {
+        if f.name == "fault_code" {
+            f.addr = u16::MAX;
+        }
+    }
+    let r = c.store_state(Id::new(1), &past);
+    assert!(matches!(r, Err(Error::Descriptor(_))), "{r:?}");
+    assert!(c.store_state(Id::new(1), &descriptor()).is_ok());
+}
+
 /// Board data alone leaves the servo factory-fresh: the GUI's virgin
 /// variant.
 #[test]

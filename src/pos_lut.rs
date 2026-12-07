@@ -104,6 +104,8 @@ struct Window<'a> {
     page: &'a Field,
     points: &'a Field,
     state: &'a Field,
+    /// Points and state: the one READ's length.
+    read_len: u16,
 }
 
 impl<'a> Window<'a> {
@@ -112,23 +114,33 @@ impl<'a> Window<'a> {
             d.field(name)
                 .ok_or_else(|| Error::Descriptor(format!("no {name} in {}", d.model)))
         };
-        let w = Window {
-            page: field("pos_lut_page")?,
-            points: field("pos_lut_points")?,
-            state: field("pos_lut_state")?,
-        };
+        let (page, points, state) = (
+            field("pos_lut_page")?,
+            field("pos_lut_points")?,
+            field("pos_lut_state")?,
+        );
         let cmd = field("pos_lut_cmd")?;
-        if cmd.addr != w.page.end()
-            || w.points.addr != cmd.end()
-            || w.state.addr != w.points.end()
-            || w.points.width as usize != 2 * PAGE_POINTS
-        {
-            return Err(Error::Descriptor(format!(
+        let end = |f: &Field| f.addr.checked_add(f.width);
+        match points.width.checked_add(state.width) {
+            Some(read_len)
+                if Some(cmd.addr) == end(page)
+                    && Some(points.addr) == end(cmd)
+                    && Some(state.addr) == end(points)
+                    && end(state).is_some()
+                    && points.width as usize == 2 * PAGE_POINTS =>
+            {
+                Ok(Window {
+                    page,
+                    points,
+                    state,
+                    read_len,
+                })
+            }
+            _ => Err(Error::Descriptor(format!(
                 "{}: lut window is not page, cmd, {PAGE_POINTS} points, state in a row",
                 d.model
-            )));
+            ))),
         }
-        Ok(w)
     }
 }
 
@@ -159,9 +171,7 @@ async fn fetch<P: Pipe>(
     page: u8,
 ) -> Result<([i16; PAGE_POINTS], u8), Error> {
     command(c, id, w, page, cmd::FETCH, None).await?;
-    let b = c
-        .read(id, w.points.addr, w.points.width + w.state.width)
-        .await?;
+    let b = c.read(id, w.points.addr, w.read_len).await?;
     if b.len() < 2 * PAGE_POINTS + 1 {
         return Err(Error::Link(LinkError::Desync("short lut page".into())));
     }
@@ -344,5 +354,29 @@ mod tests {
         assert!(
             matches!(Window::resolve(&d), Err(Error::Descriptor(m)) if m.contains("pos_lut_state"))
         );
+    }
+
+    /// A descriptor built by hand skips `parse`'s checks.
+    #[test]
+    fn a_window_past_the_address_space_is_refused() {
+        const SPEC: &str = r#"{
+            "format": 2, "model": "osc-servo", "model_number": 257,
+            "firmware_major": 0, "firmware_minor": 1, "table_size": 1024,
+            "fields": [
+                {"name": "pos_lut_page", "addr": 412, "width": 1, "access": "rw", "kind": "uint"},
+                {"name": "pos_lut_cmd", "addr": 413, "width": 1, "access": "rw", "kind": "uint"},
+                {"name": "pos_lut_points", "addr": 414, "width": 64, "access": "rw", "kind": "bytes"},
+                {"name": "pos_lut_state", "addr": 478, "width": 1, "access": "ro", "kind": "uint"}
+            ]
+        }"#;
+        let edit = |name: &str, f: fn(&mut Field)| {
+            let mut d = Descriptor::parse(SPEC).unwrap();
+            d.fields.iter_mut().filter(|x| x.name == name).for_each(f);
+            d
+        };
+        let d = edit("pos_lut_page", |f| f.addr = u16::MAX);
+        assert!(matches!(Window::resolve(&d), Err(Error::Descriptor(_))));
+        let d = edit("pos_lut_state", |f| f.width = u16::MAX);
+        assert!(matches!(Window::resolve(&d), Err(Error::Descriptor(_))));
     }
 }
