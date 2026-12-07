@@ -33,6 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if ids.is_empty() {
         return Err(usage.into());
     }
+    let width = u8::try_from(GOAL_POSITION.width())?;
     let mut c = Client::connect(NusbPipe::open()?)?;
 
     let telemetry = match mode.as_str() {
@@ -43,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         "profile" => {
             let words = [
-                span_word(GOAL_POSITION.addr(), GOAL_POSITION.width()),
+                span_word(GOAL_POSITION.addr(), width),
                 span_word(table::addr::telemetry::common::FAULT_FLAGS, 2),
             ];
             let mut spans = Vec::new();
@@ -63,7 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cycle = Cycle::new(
         vec![Group {
             addr: GOAL_POSITION.addr(),
-            count: GOAL_POSITION.width(),
+            count: width,
             ids: ids.clone(),
         }],
         telemetry,

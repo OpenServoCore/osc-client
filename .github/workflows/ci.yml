@@ -34,6 +34,14 @@ jobs:
         run: cargo test --no-default-features --features fake-adapter,bench
       - name: cargo build (nusb backend)
         run: cargo build
+      - name: cargo build (every target, default features)
+        run: cargo build --all-targets
+      - name: cargo test (default features)
+        run: cargo test
+      - name: cargo doc (fake-adapter)
+        run: cargo doc --no-deps --no-default-features --features fake-adapter
+        env:
+          RUSTDOCFLAGS: -D warnings
       - name: cargo check (wasm32, no default features)
         run: cargo check --target wasm32-unknown-unknown --no-default-features
       - name: cargo clippy (wasm32, no default features)
