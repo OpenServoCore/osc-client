@@ -528,36 +528,51 @@ pub fn status(b: u8) -> Option<Status> {
     })
 }
 
+/// [`InfoData`] off the wire. A longer payload decodes, so a release that
+/// appends fields still reads.
 fn info_from(data: &[u8]) -> Result<BootInfo, Error> {
-    let i = payload::<InfoData>(data).ok_or(MALFORMED)?;
+    let [
+        c0,
+        c1,
+        c2,
+        c3,
+        e0,
+        e1,
+        b0,
+        b1,
+        a0,
+        a1,
+        mode,
+        boot_baud,
+        k0,
+        k1,
+        k2,
+        k3,
+        m0,
+        m1,
+        ..,
+    ] = *data
+    else {
+        return Err(MALFORMED);
+    };
     Ok(BootInfo {
-        capacity: i.capacity,
-        erase_size: i.erase_size,
-        boot_version: i.boot_version,
-        app_version: i.app_version,
-        mode: i.mode,
-        boot_baud: i.boot_baud,
-        compat: i.compat,
-        max_payload: i.max_payload,
+        capacity: u32::from_le_bytes([c0, c1, c2, c3]),
+        erase_size: u16::from_le_bytes([e0, e1]),
+        boot_version: u16::from_le_bytes([b0, b1]),
+        app_version: u16::from_le_bytes([a0, a1]),
+        mode,
+        boot_baud,
+        compat: u32::from_le_bytes([k0, k1, k2, k3]),
+        max_payload: u16::from_le_bytes([m0, m1]),
     })
 }
 
+/// [`VerifyData`] off the wire, read as [`info_from`] reads.
 fn crc_from(data: &[u8]) -> Result<u16, Error> {
-    payload::<VerifyData>(data).map(|v| v.crc).ok_or(MALFORMED)
-}
-
-/// A reply payload as its protocol struct, `None` when shorter. A longer
-/// one decodes, so a release that appends fields still reads.
-#[allow(unsafe_code)]
-fn payload<T: Copy>(data: &[u8]) -> Option<T> {
-    if data.len() < size_of::<T>() {
-        return None;
+    match *data {
+        [c0, c1, ..] => Ok(u16::from_le_bytes([c0, c1])),
+        _ => Err(MALFORMED),
     }
-    // SAFETY: `data` covers `T` and `read_unaligned` takes any alignment.
-    // `T` is only ever a tinyboot-protocol payload struct: padding-free,
-    // every bit pattern valid, its memory bytes the wire bytes
-    // (tinyboot-protocol refuses big-endian targets).
-    Some(unsafe { data.as_ptr().cast::<T>().read_unaligned() })
 }
 
 // Reply windows: the reply's wire time at the bus rate plus MARGIN times
@@ -729,6 +744,25 @@ mod tests {
                 max_payload: 240,
             })
         );
+    }
+
+    #[test]
+    fn info_decodes_each_field_at_its_wire_offset() {
+        let wire: Vec<u8> = (1..=InfoData::SIZE as u8).collect();
+        assert_eq!(
+            info_from(&wire),
+            Ok(BootInfo {
+                capacity: 0x0403_0201,
+                erase_size: 0x0605,
+                boot_version: 0x0807,
+                app_version: 0x0A09,
+                mode: 0x0B,
+                boot_baud: 0x0C,
+                compat: 0x100F_0E0D,
+                max_payload: 0x1211,
+            })
+        );
+        assert_eq!(crc_from(&[0xEF, 0xBE, 0x00]), Ok(0xBEEF));
     }
 
     #[test]
