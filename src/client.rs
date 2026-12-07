@@ -431,13 +431,22 @@ impl<P: Pipe> Client<P> {
         self.pipe.pause(d).await;
     }
 
-    /// Digest a single-status reply: exactly one OK status or an error.
-    fn sole_ok(reply: Reply) -> Result<Status, Error> {
+    /// Digest a single-status reply to `id`: exactly one OK status or an
+    /// error. A unicast reply must come from `id`: a late status of another
+    /// servo can land in this exchange's window.
+    fn sole_ok(id: Id, reply: Reply) -> Result<Status, Error> {
         if let Outcome::Timeout { slot } = reply.outcome {
             return Err(Error::Timeout { slot });
         }
         let [status] = <[Status; 1]>::try_from(reply.statuses)
             .map_err(|got| desync_msg(format!("one status, got {}", got.len())))?;
+        if id.is_unicast() && status.id != id.as_byte() {
+            return Err(desync_msg(format!(
+                "a status from id {}, got one from id {}",
+                id.as_byte(),
+                status.id
+            )));
+        }
         match status.result {
             Some(ResultCode::Ok) => Ok(status),
             Some(code) => Err(Error::Servo(code)),
@@ -447,7 +456,7 @@ impl<P: Pipe> Client<P> {
 
     pub async fn ping(&mut self, id: Id) -> Result<Ping, Error> {
         let inst = Inst::instruction(Opcode::Ping, 0);
-        let status = Self::sole_ok(self.exchange(id, inst, &[]).await?)?;
+        let status = Self::sole_ok(id, self.exchange(id, inst, &[]).await?)?;
         if status.payload.len() < 4 {
             return Err(desync_msg("short PING payload".into()));
         }
@@ -494,7 +503,7 @@ impl<P: Pipe> Client<P> {
         let mut p = [0u8; 8];
         let n = build::read(&mut p, addr, count).map_err(|_| Error::Servo(ResultCode::Range))?;
         let inst = Inst::instruction(Opcode::Read, 0);
-        let status = Self::sole_ok(self.exchange_again(id, inst, &p[..n]).await?)?;
+        let status = Self::sole_ok(id, self.exchange_again(id, inst, &p[..n]).await?)?;
         Ok(status.payload)
     }
 
@@ -531,7 +540,7 @@ impl<P: Pipe> Client<P> {
         let mut p = [0u8; 1];
         let n = build::read_profile(&mut p, slot).map_err(|_| Error::Servo(ResultCode::Range))?;
         let inst = Inst::instruction(Opcode::Read, Inst::FLAG_PROFILE);
-        let status = Self::sole_ok(self.exchange_again(id, inst, &p[..n]).await?)?;
+        let status = Self::sole_ok(id, self.exchange_again(id, inst, &p[..n]).await?)?;
         Ok(status.payload)
     }
 
@@ -563,7 +572,7 @@ impl<P: Pipe> Client<P> {
         } else {
             self.exchange_again(id, inst, &p[..n]).await?
         };
-        Self::sole_ok(reply)?;
+        Self::sole_ok(id, reply)?;
         Ok(())
     }
 
@@ -890,6 +899,61 @@ mod tests {
             Some(Error::Link(LinkError::Rejected(RejectReason::Malformed)))
         );
         assert_eq!(c.pipe_mut().sent.len(), 1, "only GET_INFO went out");
+    }
+
+    fn status_frame(id: u8, result: ResultCode, payload: &[u8]) -> Vec<u8> {
+        [&[id, Inst::status(result, false).as_byte()][..], payload].concat()
+    }
+
+    /// A late status of servo 2 lands in an exchange with servo 1.
+    #[test]
+    fn a_unicast_status_from_another_id_is_refused_and_names_both_ids() {
+        let mut c = block_on(Client::connect(Scripted::new())).unwrap();
+        let foreign = |c: &mut Client<Scripted>, result| {
+            c.pipe_mut()
+                .frames
+                .push_back(status_frame(2, result, &[0x34, 0x12, 0x01, 0x00]));
+        };
+        let names_both = |r: Result<(), Error>| match r {
+            Err(Error::Link(LinkError::Desync(m))) => {
+                assert!(m.contains("id 1") && m.contains("id 2"), "{m}")
+            }
+            other => panic!("expected a desync, got {other:?}"),
+        };
+        foreign(&mut c, ResultCode::Ok);
+        names_both(block_on(c.ping(Id::new(1))).map(|_| ()));
+        assert!(!c.versions.contains_key(&1));
+        foreign(&mut c, ResultCode::Ok);
+        names_both(block_on(c.read(Id::new(1), 0, 4)).map(|_| ()));
+        foreign(&mut c, ResultCode::Ok);
+        names_both(block_on(c.read_profile(Id::new(1), 0)).map(|_| ()));
+        foreign(&mut c, ResultCode::Ok);
+        names_both(block_on(c.write(Id::new(1), 0x100, &[0])));
+        foreign(&mut c, ResultCode::Range);
+        names_both(block_on(c.write_hold(Id::new(1), 0x100, &[0])));
+    }
+
+    #[test]
+    fn a_unicast_status_from_its_target_passes() {
+        let mut c = block_on(Client::connect(Scripted::new())).unwrap();
+        let own = status_frame(1, ResultCode::Ok, &[0x34, 0x12, 0x01, 0x00]);
+        c.pipe_mut().frames.push_back(own.clone());
+        let ping = block_on(c.ping(Id::new(1))).unwrap();
+        assert_eq!((ping.model, ping.fw), (0x1234, 0x0001));
+        c.pipe_mut().frames.push_back(own.clone());
+        assert_eq!(
+            block_on(c.read(Id::new(1), 0, 4)),
+            Ok(vec![0x34, 0x12, 0x01, 0x00])
+        );
+        c.pipe_mut().frames.push_back(own);
+        assert_eq!(block_on(c.write(Id::new(1), 0x100, &[0])), Ok(()));
+        c.pipe_mut()
+            .frames
+            .push_back(status_frame(1, ResultCode::Range, &[]));
+        assert_eq!(
+            block_on(c.write(Id::new(1), 0x100, &[0])),
+            Err(Error::Servo(ResultCode::Range))
+        );
     }
 
     #[test]
