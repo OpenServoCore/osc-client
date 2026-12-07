@@ -51,16 +51,18 @@ impl Cycle {
         c: &mut Client<P>,
         payloads: &[&[u8]],
     ) -> Result<Chain, Error> {
-        if payloads.len() != self.payload_slots() {
+        let widths = self
+            .groups
+            .iter()
+            .flat_map(|g| g.ids.iter().map(|_| g.count as usize));
+        if payloads.len() != self.payload_slots() || widths.zip(payloads).any(|(w, d)| d.len() != w)
+        {
             return Err(Error::Servo(ResultCode::Range));
         }
         let mut next = payloads;
         for g in &self.groups {
             let (batch, rest) = next.split_at(g.ids.len());
             next = rest;
-            if batch.iter().any(|d| d.len() != g.count as usize) {
-                return Err(Error::Servo(ResultCode::Range));
-            }
             let pairs: Vec<(Id, &[u8])> =
                 g.ids.iter().copied().zip(batch.iter().copied()).collect();
             c.gwrite_hold(g.addr, g.count, &pairs).await?;
@@ -70,5 +72,37 @@ impl Cycle {
             Telemetry::Span { ids, addr, count } => c.gread(ids, *addr, *count).await,
             Telemetry::Profile { ids, slot } => c.gread_profile(ids, *slot).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_lite::future::block_on;
+
+    use super::*;
+    use crate::scripted::Scripted;
+
+    #[test]
+    fn a_bad_slice_in_a_later_group_sends_nothing() {
+        let mut c = block_on(Client::connect(Scripted::new())).unwrap();
+        let group = |id| Group {
+            addr: 0x100,
+            count: 4,
+            ids: vec![Id::new(id)],
+        };
+        let cycle = Cycle::new(
+            vec![group(1), group(2)],
+            Telemetry::Span {
+                ids: vec![Id::new(1), Id::new(2)],
+                addr: 0x100,
+                count: 4,
+            },
+        );
+        let (good, bad) = ([0u8; 4], [0u8; 5]);
+        assert_eq!(
+            block_on(cycle.step(&mut c, &[&good, &bad])),
+            Err(Error::Servo(ResultCode::Range))
+        );
+        assert_eq!(c.pipe_mut().sent.len(), 1, "only GET_INFO went out");
     }
 }
