@@ -6,14 +6,14 @@
 
 use std::time::Duration;
 
-use osc_adapter_protocol::code::{BusMode, ErrorCode};
+use osc_adapter_protocol::code::BusMode;
 use osc_protocol::wire::Id;
 use osc_servo_abi::baud::BaudRate;
 
 use super::{BootInfo, CRC_NS_PER_BYTE, Image, MARGIN};
 use crate::client::Client;
 use crate::common;
-use crate::error::{Error, LinkError};
+use crate::error::{Error, Invalid, LinkError};
 use crate::mgmt::{self, Found};
 use crate::pipe::Pipe;
 
@@ -300,7 +300,7 @@ async fn session<P: Pipe>(
 
 fn osc_mode<P: Pipe>(c: &Client<P>) -> Result<(), Error> {
     if c.info().mode != BusMode::Osc {
-        return Err(Error::Link(LinkError::Rejected(ErrorCode::WrongMode)));
+        return Err(Invalid::BusMode.into());
     }
     Ok(())
 }

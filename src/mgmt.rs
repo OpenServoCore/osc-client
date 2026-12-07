@@ -427,14 +427,8 @@ fn expect_ok_from(reply: &Reply, id: Id) -> Result<(), Error> {
         [s] if s.id == id.as_byte() => match s.result {
             Some(ResultCode::Ok) => Ok(()),
             Some(code) => Err(Error::Servo(code)),
-            None => Err(Error::Link(crate::error::LinkError::Desync(
-                "reserved result code".into(),
-            ))),
+            None => Err(Error::UnexpectedReply("a result code the protocol defines")),
         },
-        other => Err(Error::Link(crate::error::LinkError::Desync(format!(
-            "expected one status from id {}, got {} statuses",
-            id.as_byte(),
-            other.len()
-        )))),
+        _ => Err(Error::UnexpectedReply("one status from the addressed id")),
     }
 }

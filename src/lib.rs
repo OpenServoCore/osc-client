@@ -42,7 +42,7 @@ pub use client::{
     Chain, Client, DEFAULT_GUARD, Ping, Reply, Status, StreamReply, TbFrame, TbReply,
     enter_bootloader, layout_matches,
 };
-pub use error::{Error, LinkError};
+pub use error::{Error, Invalid, LinkError};
 pub use session::AdapterInfo;
 
 /// The OSC adapter protocol's records, codes and results.

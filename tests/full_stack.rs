@@ -23,8 +23,8 @@ use osc_client::protocol::request::Request;
 use osc_client::session::{AdapterInfo, Record, Session};
 use osc_client::store_state::{self, CALIB_DEFAULTS, CONFIG_DEFAULTS, UNSAVED, fault};
 use osc_client::{
-    BaudRate, BusMode, Error, ErrorCode, Expect, Id, Inst, LinkError, Opcode, Outcome, ResultCode,
-    StreamReply,
+    BaudRate, BusMode, Error, ErrorCode, Expect, Id, Inst, Invalid, LinkError, Opcode, Outcome,
+    ResultCode, StreamReply,
 };
 use osc_integration::sim::{Source, expect_tel_payload, status};
 use osc_protocol::tel::{Chunk, Chunks};
@@ -665,7 +665,7 @@ fn tb_addr_past_24_bits_is_refused_unsent() {
     assert_eq!(
         c.tb_exchange(Expect::None, 3, 0x0100_0000, 0, &[])
             .unwrap_err(),
-        Error::Link(LinkError::Rejected(ErrorCode::Malformed))
+        Error::Invalid(Invalid::OutOfRange)
     );
     c.tb_exchange(Expect::None, 3, 0x00FF_FFFF, 0, &[])
         .expect("24-bit addr");
@@ -1552,7 +1552,7 @@ fn store_state_answers_an_error_for_a_hand_built_descriptor() {
         }
     }
     let r = c.store_state(Id::new(1), &below);
-    assert!(matches!(r, Err(Error::Link(LinkError::Desync(_)))), "{r:?}");
+    assert!(matches!(r, Err(Error::Descriptor(_))), "{r:?}");
     let mut past = descriptor();
     for f in &mut past.fields {
         if f.name == "fault_code" {
@@ -1916,14 +1916,16 @@ fn cycle_step_rejects_a_malformed_payload_batch() {
             count: 4,
         },
     );
-    match c.step(&cycle, &[]) {
-        Err(Error::Servo(osc_client::ResultCode::Range)) => {}
-        other => panic!("expected Range on a missing slot, got {other:?}"),
-    }
-    match c.step(&cycle, &[&[0u8; 2][..]]) {
-        Err(Error::Servo(osc_client::ResultCode::Range)) => {}
-        other => panic!("expected Range on a narrow slice, got {other:?}"),
-    }
+    assert_eq!(
+        c.step(&cycle, &[]),
+        Err(Error::Invalid(Invalid::Mismatch)),
+        "a missing slot"
+    );
+    assert_eq!(
+        c.step(&cycle, &[&[0u8; 2][..]]),
+        Err(Error::Invalid(Invalid::Mismatch)),
+        "a narrow slice"
+    );
 }
 
 #[test]
@@ -2003,10 +2005,10 @@ mod wire {
     fn wire_burst_rejects_unencodable_frames_client_side() {
         let mut c = fleet(&[5]);
         let err = c.wire_burst(&[&[]]).unwrap_err();
-        assert_eq!(err, Error::Link(LinkError::Rejected(ErrorCode::Malformed)));
+        assert_eq!(err, Error::Invalid(Invalid::Empty));
         let long = vec![0u8; 256];
         let err = c.wire_burst(&[&long]).unwrap_err();
-        assert_eq!(err, Error::Link(LinkError::Rejected(ErrorCode::Malformed)));
+        assert_eq!(err, Error::Invalid(Invalid::TooLong));
     }
 
     #[test]
@@ -2017,18 +2019,16 @@ mod wire {
         c.wire_burst(&[&full, &full, &full]).expect("507 B train");
         let over = vec![0xAAu8; 126];
         let err = c.wire_burst(&[&over, &over, &over, &over]).unwrap_err();
-        assert_eq!(err, Error::Link(LinkError::Rejected(ErrorCode::Malformed)));
+        assert_eq!(err, Error::Invalid(Invalid::TooLong));
         c.wire_burst(&[&full])
             .expect("the session is still in step");
     }
 
     #[test]
-    fn empty_wire_send_is_rejected_by_the_adapter() {
+    fn empty_wire_send_is_refused_unsent() {
         let mut c = fleet(&[5]);
-        // A bare break never raises TC, so the engine refuses to wedge on it -
-        // pinned here as the round-trip ERROR path.
         let err = c.wire_send(&[]).unwrap_err();
-        assert_eq!(err, Error::Link(LinkError::Rejected(ErrorCode::Malformed)));
+        assert_eq!(err, Error::Invalid(Invalid::Empty));
     }
 
     #[test]

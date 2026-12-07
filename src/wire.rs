@@ -19,13 +19,12 @@
 //! quiet stretch stays exact as long as some EMPTY drain lands within a
 //! wrap of it - empty drains lift the anchor along `now`.
 
-use osc_adapter_protocol::code::ErrorCode;
 use osc_adapter_protocol::envelope::HEADER;
 use osc_adapter_protocol::request::Request;
 use osc_adapter_protocol::result::{Edges, Released};
 
 use crate::client::Client;
-use crate::error::{Error, LinkError};
+use crate::error::{Error, Invalid, LinkError};
 use crate::pipe::Pipe;
 
 /// Line level after a captured edge: `Low` is a falling edge.
@@ -55,9 +54,14 @@ pub struct EdgeDrain {
 }
 
 impl<P: Pipe> Client<P> {
-    /// One law break plus `bytes` verbatim: no validation, any shape.
+    /// One law break plus `bytes` verbatim: no validation, any shape but
+    /// empty. An empty `bytes` is [`Invalid::Empty`] and not sent: a bare
+    /// break never raises TC, so the engine would wedge on it.
     /// Returns the wire-release tick.
     pub async fn wire_send(&mut self, bytes: &[u8]) -> Result<u32, Error> {
+        if bytes.is_empty() {
+            return Err(Invalid::Empty.into());
+        }
         self.await_release(&Request::WireSend { bytes }).await
     }
 
@@ -69,14 +73,17 @@ impl<P: Pipe> Client<P> {
     pub async fn wire_burst(&mut self, frames: &[&[u8]]) -> Result<u32, Error> {
         let mut stream = Vec::new();
         for f in frames {
-            if f.is_empty() || f.len() > 255 {
-                return Err(Error::Link(LinkError::Rejected(ErrorCode::Malformed)));
+            if f.is_empty() {
+                return Err(Invalid::Empty.into());
+            }
+            if f.len() > 255 {
+                return Err(Invalid::TooLong.into());
             }
             stream.push(f.len() as u8);
             stream.extend_from_slice(f);
         }
         if stream.len() > self.wire_burst_stream_max() {
-            return Err(Error::Link(LinkError::Rejected(ErrorCode::Malformed)));
+            return Err(Invalid::TooLong.into());
         }
         self.await_release(&Request::WireBurst { frames: &stream })
             .await

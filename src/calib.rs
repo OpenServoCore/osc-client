@@ -4,7 +4,7 @@ use osc_protocol::wire::Id;
 
 use crate::client::Client;
 use crate::descriptor::Descriptor;
-use crate::error::{Error, LinkError};
+use crate::error::Error;
 use crate::pipe::Pipe;
 
 /// `gear_class`: the gear train's material, written by `osc-ident`'s rules
@@ -24,6 +24,6 @@ pub async fn gear_class<P: Pipe>(
     let byte = b
         .first()
         .copied()
-        .ok_or_else(|| Error::Link(LinkError::Desync("short gear_class".into())))?;
+        .ok_or_else(|| Error::Descriptor(format!("gear_class in {} is 0 bytes wide", d.model)))?;
     Ok(GearClass::from_u8(byte))
 }

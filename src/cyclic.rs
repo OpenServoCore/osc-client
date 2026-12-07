@@ -4,10 +4,10 @@
 //! the implicit ack: a rejected write surfaces as ALERT on that servo's
 //! status. Pacing is the caller's; there is no timer here.
 
-use osc_protocol::wire::{Id, ResultCode};
+use osc_protocol::wire::Id;
 
 use crate::client::{Chain, Client};
-use crate::error::Error;
+use crate::error::{Error, Invalid};
 use crate::pipe::Pipe;
 
 /// One uniform GWRITE group: `count` bytes at `addr` for each listed target.
@@ -45,7 +45,8 @@ impl Cycle {
 
     /// One hot-loop exchange. `payloads` is group-major (see
     /// [`Self::payload_slots`]); a wrong slot count or slice width is a
-    /// caller bug and answers `range` without touching the wire.
+    /// caller bug and answers [`Invalid::Mismatch`] without touching the
+    /// wire.
     pub async fn step<P: Pipe>(
         &self,
         c: &mut Client<P>,
@@ -57,7 +58,7 @@ impl Cycle {
             .flat_map(|g| g.ids.iter().map(|_| g.count as usize));
         if payloads.len() != self.payload_slots() || widths.zip(payloads).any(|(w, d)| d.len() != w)
         {
-            return Err(Error::Servo(ResultCode::Range));
+            return Err(Invalid::Mismatch.into());
         }
         let mut next = payloads;
         for g in &self.groups {
@@ -101,7 +102,7 @@ mod tests {
         let (good, bad) = ([0u8; 4], [0u8; 5]);
         assert_eq!(
             block_on(cycle.step(&mut c, &[&good, &bad])),
-            Err(Error::Servo(ResultCode::Range))
+            Err(Error::Invalid(Invalid::Mismatch))
         );
         assert_eq!(c.pipe_mut().sent.len(), 1, "only GET_INFO went out");
     }
