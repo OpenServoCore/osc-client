@@ -34,6 +34,7 @@ pub mod state {
 
 /// Why a table did not go live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LutError {
     /// `torque_enable` is on: the servo refuses STORE and COMMIT, so the
     /// host never sends them.

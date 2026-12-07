@@ -67,7 +67,8 @@ pub const NOT_SAVED: &str = "changes not saved: a reboot loses them";
 /// it cannot run on.
 pub const REFUSED: &str = "closed mode refused: Ke, the current cap or the speed ceiling is 0, unset; run an identification: osc-ident run";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StoreState {
     /// `status_flags`, whole.
     pub status: u8,

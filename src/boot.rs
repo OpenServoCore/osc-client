@@ -34,7 +34,8 @@ pub struct Selected {
 
 /// A device's Info reply: [`InfoData`]'s fields, which is packed and
 /// derives neither `Debug` nor `PartialEq`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BootInfo {
     /// App region capacity, bytes.
     pub capacity: u32,
@@ -288,6 +289,7 @@ impl Image {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ImageError {
     /// An ELF file: the `.bin` objcopy makes from it is the image.
     Elf,
@@ -318,6 +320,7 @@ impl std::error::Error for ImageError {}
 
 /// Why [`install`] stopped, short of a device status ([`Error::Boot`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum InstallError {
     /// No clean `select` reply carrying the id: nobody answered, or the
     /// reply was garbled.

@@ -44,6 +44,7 @@ pub trait Pipe {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PipeError {
     /// Transport failure (USB error, device gone).
     Io(String),

@@ -16,6 +16,7 @@ pub const FORMAT: u8 = osc_servo_abi::descriptors::FORMAT as u8;
 const _: () = assert!(osc_servo_abi::descriptors::FORMAT <= u8::MAX as u32);
 
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct Descriptor {
     pub format: u8,
     pub model: String,
@@ -27,6 +28,7 @@ pub struct Descriptor {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
 pub struct Field {
     pub name: String,
     pub addr: u16,
@@ -43,6 +45,7 @@ pub struct Field {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Access {
     Ro,
     Rw,
@@ -59,6 +62,7 @@ impl Access {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Kind {
     Uint,
     Int,
@@ -75,6 +79,7 @@ pub struct Variant {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ParseError {
     Json(serde_json::Error),
     Format(u8),
@@ -146,6 +151,7 @@ pub struct Registry {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub enum Selection<'a> {
     Exact(&'a Descriptor),
     /// Same major, older minor: a valid subset of the servo's table.
@@ -224,6 +230,7 @@ pub enum Value {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CodecError {
     ReadOnly,
     /// The value's variant is not the field's kind.

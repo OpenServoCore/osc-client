@@ -31,6 +31,7 @@ const APP_REGION: u64 = 58_112;
 const BRINGUP_NS: u64 = 65_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Phase {
     /// The roster walk and every roster servo to its bootloader
     /// ([`enter`]).
@@ -45,6 +46,7 @@ pub enum Phase {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Progress<'a> {
     Phase(Phase),
     /// After each acked write of the install on `uid`, in image bytes.
@@ -57,6 +59,7 @@ pub enum Progress<'a> {
 
 /// Where a session left one device.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Fate {
     /// Installed, and its app reports the image's version.
     Confirmed,
@@ -95,6 +98,7 @@ impl Chosen {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Device {
     /// The tinyboot id.
     pub uid: Vec<u8>,
@@ -103,8 +107,16 @@ pub struct Device {
     pub fate: Fate,
 }
 
+impl Device {
+    /// One device's verdict, for a report built by hand.
+    pub fn new(uid: Vec<u8>, id: Option<Id>, fate: Fate) -> Self {
+        Self { uid, id, fate }
+    }
+}
+
 /// Every device the session did not return to its app unchanged.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Report {
     pub devices: Vec<Device>,
 }

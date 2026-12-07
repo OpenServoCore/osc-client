@@ -26,6 +26,7 @@ use crate::session::{AdapterInfo, Record, Session, Tag};
 
 /// One decoded status frame: the responder's verdict plus payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Status {
     /// GREAD list position; 0 for unicast; arrival order under ENUM collect.
     pub slot: u8,
@@ -41,6 +42,7 @@ pub struct Status {
 
 /// The raw digest of one command: streamed statuses plus its terminal.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Reply {
     pub statuses: Vec<Status>,
     pub outcome: Outcome,
@@ -59,6 +61,7 @@ pub struct Reply {
 /// arrival order (payload byte 0 is the stream_seq - a corrupt frame is
 /// dropped by the adapter and shows up as `garble` plus a seq gap).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StreamReply {
     /// The arm's own ack, when the instruction owed one (a broadcast or
     /// NOREPLY arm owes none).
@@ -104,7 +107,8 @@ impl TbFrame {
 }
 
 /// The digest of one TB_EXCHANGE: its clean replies plus its terminal.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TbReply {
     pub frames: Vec<TbFrame>,
     pub outcome: Outcome,
@@ -115,6 +119,7 @@ pub struct TbReply {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Ping {
     pub model: u16,
     pub fw: u16,
