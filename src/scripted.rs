@@ -28,6 +28,8 @@ pub(crate) struct Scripted {
     pub frames: VecDeque<Vec<u8>>,
     /// A request kind answered by an ERROR of this code.
     pub refuse: Option<(u8, ErrorCode)>,
+    /// The ring laps the DONE of each exchange reports.
+    pub laps: u16,
 }
 
 /// A version 1 INFO with these limits.
@@ -71,6 +73,7 @@ impl Scripted {
             delay: Duration::ZERO,
             frames: VecDeque::new(),
             refuse: None,
+            laps: 0,
         }
     }
 
@@ -104,6 +107,7 @@ impl Pipe for Scripted {
         let mut x = Exchange::default();
         x.outcome = Outcome::Complete;
         x.frames = frame.is_some() as u16;
+        x.laps = self.laps;
         let done = match kind {
             _ if self.refuse.is_some_and(|(k, _)| k == kind) => {
                 let code = self.refuse.map_or(ErrorCode::Malformed, |(_, c)| c);
