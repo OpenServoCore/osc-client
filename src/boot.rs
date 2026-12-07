@@ -6,7 +6,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use osc_adapter_protocol::code::{ErrorCode, Expect, Outcome};
+use osc_adapter_protocol::code::{Expect, Outcome};
 use osc_servo_abi::device;
 use tinyboot_protocol::crc::{CRC_INIT, crc16};
 use tinyboot_protocol::{COMPAT_UNSET, EraseData, InfoData, VerifyData};
@@ -19,8 +19,8 @@ pub use update::{
     enter, list, update,
 };
 
-use crate::client::{Client, TbFrame, TbReply, desync_msg};
-use crate::error::{Error, LinkError};
+use crate::client::{Client, TbFrame, TbReply};
+use crate::error::{Error, Invalid};
 use crate::pipe::Pipe;
 
 /// The devices a `select` drew: each clean reply's id, as the device sent
@@ -54,7 +54,8 @@ pub struct BootInfo {
 /// Select every device whose id starts with the first `bits` bits of
 /// `prefix` (bit `k` is `prefix[k / 8] >> (k % 8) & 1`) and deselect the
 /// rest. Each selected device answers with its id after a slot drawn from
-/// `seed`. A `prefix` shorter than `bits` is refused unsent.
+/// `seed`. A `prefix` shorter than `bits` is refused unsent as
+/// [`Invalid::Mismatch`].
 pub async fn select<P: Pipe>(
     c: &mut Client<P>,
     seed: u8,
@@ -62,7 +63,7 @@ pub async fn select<P: Pipe>(
     bits: u8,
 ) -> Result<Selected, Error> {
     let Some(prefix) = prefix.get(..bits.div_ceil(8) as usize) else {
-        return Err(Error::Link(LinkError::Rejected(ErrorCode::BadPayload)));
+        return Err(Invalid::Mismatch.into());
     };
     let mut data = vec![seed, bits];
     data.extend_from_slice(prefix);
@@ -377,7 +378,7 @@ pub async fn install<P: Pipe>(
     select_one(c, uid).await?;
     let info = info(c).await?;
     if info.erase_size == 0 {
-        return Err(MALFORMED);
+        return Err(Error::UnexpectedReply("an erase size above 0"));
     }
     if info.compat != COMPAT_UNSET && image.compat != info.compat {
         return Err(InstallError::Incompatible {
@@ -407,7 +408,9 @@ pub async fn install<P: Pipe>(
 
     let chunk = u32::from(info.max_payload.min(c.info().max_tb_payload)) & !3;
     if chunk == 0 {
-        return Err(MALFORMED);
+        return Err(Error::UnexpectedReply(
+            "a payload limit of at least one word",
+        ));
     }
     let mut buf = Vec::with_capacity(chunk as usize);
     for addr in (0..padded).step_by(chunk as usize) {
@@ -438,8 +441,11 @@ pub async fn install<P: Pipe>(
 
 /// Select the device whose full id is `uid` and no other.
 async fn select_one<P: Pipe>(c: &mut Client<P>, uid: &[u8]) -> Result<(), Error> {
-    if uid.is_empty() || uid.len() as u64 > MAX_UID {
-        return Err(Error::Link(LinkError::Rejected(ErrorCode::BadPayload)));
+    if uid.is_empty() {
+        return Err(Invalid::Empty.into());
+    }
+    if uid.len() as u64 > MAX_UID {
+        return Err(Invalid::TooLong.into());
     }
     let s = select(c, 0, uid, (uid.len() * 8) as u8).await?;
     if s.garble != 0 || s.ids.as_slice() != [uid] {
@@ -489,7 +495,7 @@ fn only(r: TbReply) -> Result<TbFrame, Error> {
     r.frames
         .into_iter()
         .next()
-        .ok_or_else(|| desync_msg(format!("tinyboot exchange ended {outcome:?} with no reply")))
+        .ok_or(Error::UnexpectedReply("a tinyboot reply"))
 }
 
 fn selected(r: TbReply) -> Result<Selected, Error> {
@@ -504,17 +510,20 @@ fn selected(r: TbReply) -> Result<Selected, Error> {
     })
 }
 
-const MALFORMED: Error = Error::Link(LinkError::Malformed);
+const BAD_ECHO: Error = Error::UnexpectedReply("a tinyboot reply echoing the command and address");
+const SHORT_INFO: Error = Error::UnexpectedReply("a whole tinyboot Info");
 
 /// A reply's data, once it echoes the request and answers `Ok`.
 fn check(f: &TbFrame, cmd: Cmd, addr: u32) -> Result<&[u8], Error> {
     if f.cmd != cmd as u8 || f.addr != addr {
-        return Err(MALFORMED);
+        return Err(BAD_ECHO);
     }
     match status(f.status) {
         Some(Status::Ok) => Ok(&f.data),
         Some(s) => Err(Error::Boot(s)),
-        None => Err(MALFORMED),
+        None => Err(Error::UnexpectedReply(
+            "a tinyboot status the protocol defines",
+        )),
     }
 }
 
@@ -558,7 +567,7 @@ fn info_from(data: &[u8]) -> Result<BootInfo, Error> {
         ..,
     ] = *data
     else {
-        return Err(MALFORMED);
+        return Err(SHORT_INFO);
     };
     Ok(BootInfo {
         capacity: u32::from_le_bytes([c0, c1, c2, c3]),
@@ -576,7 +585,7 @@ fn info_from(data: &[u8]) -> Result<BootInfo, Error> {
 fn crc_from(data: &[u8]) -> Result<u16, Error> {
     match *data {
         [c0, c1, ..] => Ok(u16::from_le_bytes([c0, c1])),
-        _ => Err(MALFORMED),
+        _ => Err(Error::UnexpectedReply("a 2-byte CRC")),
     }
 }
 
@@ -771,12 +780,12 @@ mod tests {
     }
 
     #[test]
-    fn info_short_payload_is_malformed() {
+    fn info_short_payload_is_an_unexpected_reply() {
         let f = device_reply(Cmd::Info, Status::Ok, 0, |f| {
             f.data.info = INFO;
             f.len = InfoData::SIZE - 1;
         });
-        assert_eq!(check(&f, Cmd::Info, 0).and_then(info_from), Err(MALFORMED));
+        assert_eq!(check(&f, Cmd::Info, 0).and_then(info_from), Err(SHORT_INFO));
     }
 
     #[test]
@@ -789,11 +798,11 @@ mod tests {
     }
 
     #[test]
-    fn verify_short_payload_is_malformed() {
+    fn verify_short_payload_is_an_unexpected_reply() {
         let f = device_reply(Cmd::Verify, Status::Ok, 4096, |f| raw(f, &[0xEF]));
         assert_eq!(
             check(&f, Cmd::Verify, 4096).and_then(crc_from),
-            Err(MALFORMED)
+            Err(Error::UnexpectedReply("a 2-byte CRC"))
         );
     }
 
@@ -821,17 +830,22 @@ mod tests {
     }
 
     #[test]
-    fn unknown_status_byte_is_malformed() {
+    fn unknown_status_byte_is_an_unexpected_reply() {
         let mut f = device_reply(Cmd::Erase, Status::Ok, 0x400, |_| {});
         f.status = 0x08;
-        assert_eq!(check(&f, Cmd::Erase, 0x400), Err(MALFORMED));
+        assert_eq!(
+            check(&f, Cmd::Erase, 0x400),
+            Err(Error::UnexpectedReply(
+                "a tinyboot status the protocol defines"
+            ))
+        );
     }
 
     #[test]
-    fn wrong_echo_is_malformed() {
+    fn wrong_echo_is_an_unexpected_reply() {
         let f = device_reply(Cmd::Write, Status::Ok, 0x500, |_| {});
-        assert_eq!(check(&f, Cmd::Erase, 0x500), Err(MALFORMED));
-        assert_eq!(check(&f, Cmd::Write, 0x600), Err(MALFORMED));
+        assert_eq!(check(&f, Cmd::Erase, 0x500), Err(BAD_ECHO));
+        assert_eq!(check(&f, Cmd::Write, 0x600), Err(BAD_ECHO));
     }
 
     #[test]
@@ -857,11 +871,11 @@ mod tests {
     }
 
     #[test]
-    fn select_reply_with_wrong_echo_is_malformed() {
+    fn select_reply_with_wrong_echo_is_an_unexpected_reply() {
         let f = device_reply(Cmd::Info, Status::Ok, 0, |f| raw(f, &[1; 12]));
         assert_eq!(
             selected(reply(vec![f], Outcome::Complete, 0)),
-            Err(MALFORMED)
+            Err(BAD_ECHO)
         );
     }
 

@@ -12,7 +12,7 @@ use osc_servo_abi::table;
 
 use crate::client::Client;
 use crate::descriptor::Descriptor;
-use crate::error::{Error, LinkError};
+use crate::error::Error;
 use crate::pipe::Pipe;
 
 use osc_servo_abi::table::telemetry::StatusFlags;
@@ -164,17 +164,17 @@ pub async fn read<P: Pipe>(c: &mut Client<P>, id: Id, d: &Descriptor) -> Result<
     let lo = table::addr::telemetry::common::STATUS_FLAGS;
     let hi = end(refused)?.max(end(code)?);
     let b = c.read_span(id, lo, hi).await?;
-    let at = |addr: u16| {
+    let at = |f: &str, addr: u16| {
         addr.checked_sub(lo)
             .and_then(|i| b.get(i as usize))
             .copied()
-            .ok_or_else(|| Error::Link(LinkError::Desync("short stored state".into())))
+            .ok_or_else(|| Error::Descriptor(format!("{f} in {} lies below status_flags", d.model)))
     };
-    let refused = at(refused.addr)?;
+    let refused = at(&refused.name, refused.addr)?;
     Ok(StoreState {
-        status: at(table::addr::telemetry::common::STATUS_FLAGS)?,
+        status: at("status_flags", lo)?,
         refused,
-        fault_code: at(code.addr)?,
+        fault_code: at(&code.name, code.addr)?,
         refused_modes: mode_names(refused, d),
     })
 }

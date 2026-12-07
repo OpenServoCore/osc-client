@@ -9,7 +9,7 @@ use osc_protocol::wire::Id;
 use osc_servo_abi::table;
 
 use crate::client::Client;
-use crate::error::{Error, LinkError};
+use crate::error::Error;
 use crate::pipe::Pipe;
 
 use table::field::config::common as cfg;
@@ -51,7 +51,7 @@ pub struct Health {
 pub async fn identity<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<Identity, Error> {
     let b = c.read(id, ident::MODEL_NUMBER.addr(), IDENTITY_LEN).await?;
     if b.len() < IDENTITY_LEN as usize {
-        return Err(short("identity"));
+        return Err(Error::UnexpectedReply("the whole identity block"));
     }
     let fw = u16::from_le_bytes([b[2], b[3]]);
     c.note_version(id, fw);
@@ -67,7 +67,7 @@ pub async fn health<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<Health, Error>
     c.check_layout(id).await?;
     let b = c.read(id, tel::FAULT_FLAGS.addr(), HEALTH_LEN).await?;
     if b.len() < HEALTH_LEN as usize {
-        return Err(short("health"));
+        return Err(Error::UnexpectedReply("the whole health block"));
     }
     Ok(Health {
         fault_flags: b[0],
@@ -113,7 +113,7 @@ pub async fn sync_response_deadline<P: Pipe>(
             )
             .await?;
         let [lo, hi, ..] = b[..] else {
-            return Err(short("response deadline"));
+            return Err(Error::UnexpectedReply("a 2-byte response deadline"));
         };
         let held = u16::from_le_bytes([lo, hi]);
         if held != us {
@@ -123,8 +123,4 @@ pub async fn sync_response_deadline<P: Pipe>(
         }
     }
     Ok(rewritten)
-}
-
-fn short(what: &str) -> Error {
-    Error::Link(LinkError::Desync(format!("short {what} payload")))
 }

@@ -12,7 +12,7 @@ use osc_protocol::wire::Id;
 
 use crate::client::Client;
 use crate::descriptor::{Descriptor, Field};
-use crate::error::{Error, LinkError};
+use crate::error::Error;
 use crate::pipe::Pipe;
 
 /// How long a host waits for the verdict the servo's main loop lands
@@ -173,7 +173,7 @@ async fn fetch<P: Pipe>(
     command(c, id, w, page, cmd::FETCH, None).await?;
     let b = c.read(id, w.points.addr, w.read_len).await?;
     if b.len() < 2 * PAGE_POINTS + 1 {
-        return Err(Error::Link(LinkError::Desync("short lut page".into())));
+        return Err(Error::UnexpectedReply("a whole position table page"));
     }
     let mut points = [0i16; PAGE_POINTS];
     for (k, pair) in points.iter_mut().zip(b.as_chunks::<2>().0) {
@@ -191,7 +191,7 @@ async fn read_state<P: Pipe>(c: &mut Client<P>, id: Id, w: &Window<'_>) -> Resul
     let b = c.read(id, w.state.addr, w.state.width).await?;
     b.first()
         .copied()
-        .ok_or_else(|| Error::Link(LinkError::Desync("short pos_lut_state".into())))
+        .ok_or(Error::UnexpectedReply("a pos_lut_state byte"))
 }
 
 /// COMMIT, then the verdict: the servo judges the array in its main loop

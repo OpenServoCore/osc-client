@@ -14,5 +14,5 @@ The first release.
 - `store_state`, `calib` and `pos_lut`: the stored state and refused modes, the gear class, and the position table read and write.
 - `cyclic`: `Cycle`, the hot loop of held group writes, one COMMIT and a telemetry group read.
 - `pipe::Pipe`, the transport, with the carrier contract a transport meets. The USB pipes match the adapter by its vendor and product IDs and its interface class `ff/4f/00`.
-- `Error`, with the pipe, adapter protocol, timeout, servo, tinyboot, descriptor, position table, install and layout cases.
+- `Error`, by the layer that produced it: the pipe, the client's refusal of an input before any byte is sent (`Invalid`), the adapter protocol (`LinkError`, with `Version` for an adapter of another protocol version), a reply of another shape than the call expects (`UnexpectedReply`), the timeout, the servo's result code, tinyboot, the descriptor, the position table, the install and the table layout.
 - Features `nusb` (default), `webusb`, `fake-adapter` and `instrument`.

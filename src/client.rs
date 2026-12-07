@@ -1,13 +1,15 @@
 //! The async client: one adapter, one command in flight, typed digests over
 //! the raw record stream. Payloads come from `osc_protocol::build`, so a
-//! client cannot emit a malformed instruction; the engine re-validates and
-//! its rejections surface as [`Error::Link`].
+//! client cannot emit a malformed instruction: an input the builders refuse
+//! answers [`Error::Invalid`] unsent. The adapter re-validates and its
+//! rejections surface as [`Error::Link`].
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use futures_lite::future;
-use osc_adapter_protocol::code::{BusMode, ErrorCode, Expect, Outcome};
+use osc_adapter_protocol::EncodeError;
+use osc_adapter_protocol::code::{BusMode, Expect, Outcome};
 use osc_adapter_protocol::envelope::{KIND_NONE, SEQ_NONE};
 use osc_adapter_protocol::request::Request;
 use osc_adapter_protocol::response::{self, OscFrame};
@@ -18,7 +20,7 @@ use osc_servo_abi::baud::BaudRate;
 use osc_servo_abi::table;
 use osc_servo_abi::version::unpack_version;
 
-use crate::error::{Error, LinkError};
+use crate::error::{Error, Invalid, LinkError};
 use crate::pipe::{Pipe, PipeError};
 use crate::session::{AdapterInfo, Record, Session, Tag};
 
@@ -168,19 +170,19 @@ pub fn layout_matches(fw: u16) -> bool {
 impl<P: Pipe> Client<P> {
     /// The session's first request is GET_INFO (adapter-protocol sec 2); its
     /// INFO carries the protocol version and the tick rate results are
-    /// counted in. An adapter of another version is refused with both
-    /// numbers, and nothing but the GET_INFO is sent to it
-    /// (adapter-protocol sec 4).
+    /// counted in. An adapter of another version is refused as
+    /// [`LinkError::Version`] with both numbers, and nothing but the
+    /// GET_INFO is sent to it (adapter-protocol sec 4).
     pub async fn connect(pipe: P) -> Result<Self, Error> {
         let mut c = Self::before_info(pipe);
         let result = c.request_done(&Request::GetInfo).await?;
         let version = results::version(&result).map_err(|_| LinkError::Malformed)?;
         if version != results::VERSION {
-            return Err(desync_msg(format!(
-                "the adapter speaks adapter protocol version {version}, this client speaks \
-                 version {}: update the adapter's firmware",
-                results::VERSION
-            )));
+            return Err(LinkError::Version {
+                adapter: version,
+                client: results::VERSION,
+            }
+            .into());
         }
         c.info = AdapterInfo::parse(&result)
             .ok()
@@ -282,8 +284,8 @@ impl<P: Pipe> Client<P> {
     /// (as `slot, frame`), then the DONE's result. An ERROR on the seq, or
     /// the framing ERROR no seq owns, is the adapter refusing it. A request
     /// the codec refuses, or one whose record passes INFO `max_request`, is
-    /// refused as `MALFORMED` and not sent: the adapter would answer it so,
-    /// or take it as a framing breach (adapter-protocol sec 3.5).
+    /// [`Error::Invalid`] and not sent: the adapter would answer it
+    /// MALFORMED, or take it as a framing breach (adapter-protocol sec 3.5).
     pub(crate) async fn request(
         &mut self,
         req: &Request<'_>,
@@ -317,19 +319,23 @@ impl<P: Pipe> Client<P> {
                     self.outstanding = None;
                     return Err(Error::Link(LinkError::Rejected(code)));
                 }
-                other => return Err(desync(&format!("a response to {tag:?}"), &other)),
+                other => return Err(desync("a response to the request", tag, &other)),
             }
         }
     }
 
-    /// Encode `req` onto `out` for sending: refused as `MALFORMED` when the
+    /// Encode `req` onto `out` for sending: [`Error::Invalid`] when the
     /// codec refuses it or its record passes INFO `max_request`.
     pub(crate) fn encode(&mut self, out: &mut Vec<u8>, req: &Request<'_>) -> Result<Tag, Error> {
-        const REFUSED: Error = Error::Link(LinkError::Rejected(ErrorCode::Malformed));
         if req.encoded_len() > self.info.max_request as usize {
-            return Err(REFUSED);
+            return Err(Invalid::TooLong.into());
         }
-        self.session.encode(out, req).map_err(|_| REFUSED)
+        self.session.encode(out, req).map_err(|e| {
+            Error::Invalid(match e {
+                EncodeError::DoesNotFit | EncodeError::TooLong => Invalid::TooLong,
+                _ => Invalid::OutOfRange,
+            })
+        })
     }
 
     /// Discard the records of a request dropped after its send, up to and
@@ -342,7 +348,7 @@ impl<P: Pipe> Client<P> {
                 Record::Error { seq, .. } if seq == tag.seq || seq == SEQ_NONE => {
                     self.outstanding = None
                 }
-                other => return Err(desync(&format!("the rest of {tag:?}"), &other)),
+                other => return Err(desync("the rest of a dropped request", tag, &other)),
             }
         }
         Ok(())
@@ -352,10 +358,7 @@ impl<P: Pipe> Client<P> {
     pub(crate) async fn request_done(&mut self, req: &Request<'_>) -> Result<Vec<u8>, Error> {
         match self.request(req).await? {
             (frames, result) if frames.is_empty() => Ok(result),
-            (frames, _) => Err(desync_msg(format!(
-                "{} FRAMEs ahead of a DONE that owes none",
-                frames.len()
-            ))),
+            _ => Err(Error::UnexpectedReply("a DONE with no FRAME ahead of it")),
         }
     }
 
@@ -456,18 +459,14 @@ impl<P: Pipe> Client<P> {
             return Err(Error::Timeout { slot });
         }
         let [status] = <[Status; 1]>::try_from(reply.statuses)
-            .map_err(|got| desync_msg(format!("one status, got {}", got.len())))?;
+            .map_err(|_| Error::UnexpectedReply("one status"))?;
         if id.is_unicast() && status.id != id.as_byte() {
-            return Err(desync_msg(format!(
-                "a status from id {}, got one from id {}",
-                id.as_byte(),
-                status.id
-            )));
+            return Err(Error::UnexpectedReply("a status from the addressed id"));
         }
         match status.result {
             Some(ResultCode::Ok) => Ok(status),
             Some(code) => Err(Error::Servo(code)),
-            None => Err(desync_msg("reserved result code".into())),
+            None => Err(Error::UnexpectedReply("a result code the protocol defines")),
         }
     }
 
@@ -475,7 +474,7 @@ impl<P: Pipe> Client<P> {
         let inst = Inst::instruction(Opcode::Ping, 0);
         let status = Self::sole_ok(id, self.exchange(id, inst, &[]).await?)?;
         if status.payload.len() < 4 {
-            return Err(desync_msg("short PING payload".into()));
+            return Err(Error::UnexpectedReply("a 4-byte PING payload"));
         }
         let fw = u16::from_le_bytes([status.payload[2], status.payload[3]]);
         self.note_version(id, fw);
@@ -518,7 +517,7 @@ impl<P: Pipe> Client<P> {
 
     pub async fn read(&mut self, id: Id, addr: u16, count: u16) -> Result<Vec<u8>, Error> {
         let mut p = [0u8; 8];
-        let n = build::read(&mut p, addr, count).map_err(|_| Error::Servo(ResultCode::Range))?;
+        let n = build::read(&mut p, addr, count).map_err(invalid)?;
         let inst = Inst::instruction(Opcode::Read, 0);
         let status = Self::sole_ok(id, self.exchange_again(id, inst, &p[..n]).await?)?;
         Ok(status.payload)
@@ -543,7 +542,9 @@ impl<P: Pipe> Client<P> {
             let len = CHUNK.min(hi - addr);
             let b = self.read(id, addr, len).await?;
             if b.len() < len as usize {
-                return Err(desync_msg(format!("short read at {addr:#06x}")));
+                return Err(Error::UnexpectedReply(
+                    "as many bytes as the READ asked for",
+                ));
             }
             out.extend_from_slice(&b[..len as usize]);
             addr += len;
@@ -555,7 +556,7 @@ impl<P: Pipe> Client<P> {
     /// target pre-configured; the reply streams its gathered spans.
     pub async fn read_profile(&mut self, id: Id, slot: u8) -> Result<Vec<u8>, Error> {
         let mut p = [0u8; 1];
-        let n = build::read_profile(&mut p, slot).map_err(|_| Error::Servo(ResultCode::Range))?;
+        let n = build::read_profile(&mut p, slot).map_err(invalid)?;
         let inst = Inst::instruction(Opcode::Read, Inst::FLAG_PROFILE);
         let status = Self::sole_ok(id, self.exchange_again(id, inst, &p[..n]).await?)?;
         Ok(status.payload)
@@ -578,7 +579,7 @@ impl<P: Pipe> Client<P> {
         flags: u8,
     ) -> Result<(), Error> {
         let mut p = vec![0u8; data.len() + 4];
-        let n = build::write(&mut p, addr, data).map_err(|_| Error::Servo(ResultCode::Limit))?;
+        let n = build::write(&mut p, addr, data).map_err(invalid)?;
         let inst = Inst::instruction(Opcode::Write, flags);
         // The servo moves its address or rate after the reply: a lost reply
         // may hide a move it made, and a resend can only garble it.
@@ -596,7 +597,7 @@ impl<P: Pipe> Client<P> {
     /// Fire-and-forget write: completes at wire-TX end, no status owed.
     pub async fn write_noreply(&mut self, id: Id, addr: u16, data: &[u8]) -> Result<(), Error> {
         let mut p = vec![0u8; data.len() + 4];
-        let n = build::write(&mut p, addr, data).map_err(|_| Error::Servo(ResultCode::Limit))?;
+        let n = build::write(&mut p, addr, data).map_err(invalid)?;
         let inst = Inst::instruction(Opcode::Write, Inst::FLAG_NOREPLY);
         self.exchange(id, inst, &p[..n]).await?;
         Ok(())
@@ -604,8 +605,7 @@ impl<P: Pipe> Client<P> {
 
     pub async fn gread(&mut self, ids: &[Id], addr: u16, count: u16) -> Result<Chain, Error> {
         let mut p = vec![0u8; ids.len() + 8];
-        let n = build::gread_uniform(&mut p, addr, count, ids)
-            .map_err(|_| Error::Servo(ResultCode::Limit))?;
+        let n = build::gread_uniform(&mut p, addr, count, ids).map_err(invalid)?;
         let inst = Inst::instruction(Opcode::Gread, 0);
         let reply = self.exchange(Id::BROADCAST, inst, &p[..n]).await?;
         Ok(chain_digest(reply))
@@ -615,8 +615,7 @@ impl<P: Pipe> Client<P> {
     /// list it pre-configured for `slot`.
     pub async fn gread_profile(&mut self, ids: &[Id], slot: u8) -> Result<Chain, Error> {
         let mut p = vec![0u8; ids.len() + 4];
-        let n = build::gread_profile_uniform(&mut p, slot, ids)
-            .map_err(|_| Error::Servo(ResultCode::Limit))?;
+        let n = build::gread_profile_uniform(&mut p, slot, ids).map_err(invalid)?;
         let inst = Inst::instruction(Opcode::Gread, Inst::FLAG_PROFILE);
         let reply = self.exchange(Id::BROADCAST, inst, &p[..n]).await?;
         Ok(chain_digest(reply))
@@ -651,13 +650,11 @@ impl<P: Pipe> Client<P> {
         flags: u8,
     ) -> Result<(), Error> {
         let mut p = vec![0u8; 4 + pairs.len() * (1 + count as usize)];
-        let mut b = build::GwriteUniformBuilder::new(&mut p, addr, count)
-            .map_err(|_| Error::Servo(ResultCode::Limit))?;
+        let mut b = build::GwriteUniformBuilder::new(&mut p, addr, count).map_err(invalid)?;
         for (id, data) in pairs {
-            b.push(*id, data)
-                .map_err(|_| Error::Servo(ResultCode::Limit))?;
+            b.push(*id, data).map_err(invalid)?;
         }
-        let n = b.finish().map_err(|_| Error::Servo(ResultCode::Limit))?;
+        let n = b.finish().map_err(invalid)?;
         let inst = Inst::instruction(Opcode::Gwrite, flags);
         self.exchange(Id::BROADCAST, inst, &p[..n]).await?;
         Ok(())
@@ -694,18 +691,18 @@ impl<P: Pipe> Client<P> {
                 self.info.bps = bps;
                 Ok(())
             }
-            other => Err(desync_msg(format!(
-                "SET_BUS to {mode:?} at {bps} bps answered {other:?}"
-            ))),
+            _ => Err(Error::UnexpectedReply(
+                "a SET_BUS result of the mode and rate asked for",
+            )),
         }
     }
 
     /// One tinyboot frame, sent with no break (adapter-protocol sec 8).
     /// `expect` carries the whole reply allowance in microseconds, at least
     /// 1 for a reply; the pipe guard stretches past it for this call. `addr`
-    /// is 24 bits on the wire; a wider one is refused as `MALFORMED`, never
-    /// truncated, and so are a window of 0 for a reply and a frame whose
-    /// record passes INFO `max_request`.
+    /// is 24 bits on the wire; a wider one or a window of 0 for a reply is
+    /// [`Invalid::OutOfRange`], never truncated, and a frame whose record
+    /// passes INFO `max_request` is [`Invalid::TooLong`]. Neither is sent.
     pub async fn tb_exchange(
         &mut self,
         expect: Expect,
@@ -808,12 +805,29 @@ fn chain_digest(reply: Reply) -> Chain {
     }
 }
 
-pub(crate) fn desync(expected: &str, got: &Record) -> Error {
-    desync_msg(format!("expected {expected}, got {got:?}"))
+/// The session lost step: `got` is not the record `expected` names, of the
+/// request `tag`.
+fn desync(expected: &str, tag: Tag, got: &Record) -> Error {
+    let (what, seq, kind) = match got {
+        Record::Frame { seq, .. } => ("FRAME", seq, None),
+        Record::Done { seq, kind, .. } => ("DONE", seq, Some(kind)),
+        Record::Error { seq, kind, .. } => ("ERROR", seq, Some(kind)),
+    };
+    let kind = kind.map_or(String::new(), |k| format!(" of kind {k:#04x}"));
+    Error::Link(LinkError::Desync(format!(
+        "expected {expected} on seq {} of kind {:#04x}, got a {what} on seq {seq}{kind}",
+        tag.seq, tag.kind
+    )))
 }
 
-pub(crate) fn desync_msg(msg: String) -> Error {
-    Error::Link(LinkError::Desync(msg))
+/// What the client calls a builder's refusal of the caller's input.
+fn invalid(e: build::Error) -> Error {
+    Error::Invalid(match e {
+        build::Error::NoRoom => Invalid::TooLong,
+        build::Error::WrongLen => Invalid::Mismatch,
+        build::Error::Empty => Invalid::Empty,
+        _ => Invalid::OutOfRange,
+    })
 }
 
 #[cfg(test)]
@@ -823,6 +837,7 @@ mod tests {
 
     use futures_lite::future::block_on;
 
+    use osc_adapter_protocol::code::ErrorCode;
     use osc_adapter_protocol::kind;
     use osc_adapter_protocol::result::Encode;
 
@@ -887,12 +902,12 @@ mod tests {
         older[0] = 0x0E;
         for (result, v) in [(&newer[..], 2), (&older[..], 14)] {
             let pipe = Scripted::with_info_result(result);
-            let Err(Error::Link(LinkError::Desync(m))) = block_on(Client::connect(pipe)) else {
-                panic!("version {v} connected");
-            };
-            assert!(
-                m.contains(&format!("version {v},")) && m.contains("speaks version 1"),
-                "{m}"
+            assert_eq!(
+                block_on(Client::connect(pipe)).err(),
+                Some(Error::Link(LinkError::Version {
+                    adapter: v,
+                    client: 1
+                }))
             );
         }
         let mut pipe = Scripted::with_info_result(&older);
@@ -974,7 +989,7 @@ mod tests {
         };
         assert_eq!(
             tb(&mut c, 498).err(),
-            Some(Error::Link(LinkError::Rejected(ErrorCode::Malformed)))
+            Some(Error::Invalid(Invalid::TooLong))
         );
         assert_eq!(c.pipe_mut().sent.len(), 1, "only GET_INFO went out");
         assert!(tb(&mut c, 497).is_ok());
@@ -988,9 +1003,57 @@ mod tests {
         let data = vec![0u8; 65536 - 3 - 11 + 5];
         assert_eq!(
             block_on(c.tb_exchange(Expect::None, 2, 0, 0, &data)).err(),
-            Some(Error::Link(LinkError::Rejected(ErrorCode::Malformed)))
+            Some(Error::Invalid(Invalid::TooLong))
         );
         assert_eq!(c.pipe_mut().sent.len(), 1, "only GET_INFO went out");
+    }
+
+    #[test]
+    fn a_refusal_of_the_callers_input_answers_invalid_and_sends_nothing() {
+        let mut c = block_on(Client::connect(Scripted::new())).unwrap();
+        let id = Id::new(1);
+        assert_eq!(
+            block_on(c.write(id, 0x100, &[0; 251])),
+            Err(Error::Invalid(Invalid::TooLong))
+        );
+        assert_eq!(
+            block_on(c.gread(&[], 0x100, 4)).err(),
+            Some(Error::Invalid(Invalid::Empty))
+        );
+        assert_eq!(
+            block_on(c.gwrite(0x100, 2, &[(id, &[0][..])])),
+            Err(Error::Invalid(Invalid::Mismatch))
+        );
+        assert_eq!(
+            block_on(c.gwrite(0x100, 0, &[])),
+            Err(Error::Invalid(Invalid::OutOfRange))
+        );
+        assert_eq!(
+            block_on(c.tb_exchange(Expect::None, 3, 0x0100_0000, 0, &[])).err(),
+            Some(Error::Invalid(Invalid::OutOfRange))
+        );
+        assert_eq!(c.pipe_mut().sent.len(), 1, "only GET_INFO went out");
+    }
+
+    #[test]
+    fn a_reply_of_the_wrong_shape_answers_unexpected_reply_and_the_next_call_works() {
+        let mut c = block_on(Client::connect(Scripted::new())).unwrap();
+        let id = Id::new(1);
+        assert!(
+            matches!(block_on(c.ping(id)), Err(Error::UnexpectedReply(_))),
+            "no status"
+        );
+        c.pipe_mut()
+            .frames
+            .push_back(status_frame(1, ResultCode::Ok, &[0x34]));
+        assert!(
+            matches!(block_on(c.ping(id)), Err(Error::UnexpectedReply(_))),
+            "a short payload"
+        );
+        c.pipe_mut()
+            .frames
+            .push_back(status_frame(1, ResultCode::Ok, &[0x34, 0x12, 0x01, 0x00]));
+        assert_eq!(block_on(c.ping(id)).map(|p| p.model), Ok(0x1234));
     }
 
     fn status_frame(id: u8, result: ResultCode, payload: &[u8]) -> Vec<u8> {
@@ -999,30 +1062,30 @@ mod tests {
 
     /// A late status of servo 2 lands in an exchange with servo 1.
     #[test]
-    fn a_unicast_status_from_another_id_is_refused_and_names_both_ids() {
+    fn a_unicast_status_from_another_id_is_refused_as_an_unexpected_reply() {
         let mut c = block_on(Client::connect(Scripted::new())).unwrap();
         let foreign = |c: &mut Client<Scripted>, result| {
             c.pipe_mut()
                 .frames
                 .push_back(status_frame(2, result, &[0x34, 0x12, 0x01, 0x00]));
         };
-        let names_both = |r: Result<(), Error>| match r {
-            Err(Error::Link(LinkError::Desync(m))) => {
-                assert!(m.contains("id 1") && m.contains("id 2"), "{m}")
-            }
-            other => panic!("expected a desync, got {other:?}"),
+        let refused = |r: Result<(), Error>| {
+            assert_eq!(
+                r,
+                Err(Error::UnexpectedReply("a status from the addressed id"))
+            )
         };
         foreign(&mut c, ResultCode::Ok);
-        names_both(block_on(c.ping(Id::new(1))).map(|_| ()));
+        refused(block_on(c.ping(Id::new(1))).map(|_| ()));
         assert!(!c.versions.contains_key(&1));
         foreign(&mut c, ResultCode::Ok);
-        names_both(block_on(c.read(Id::new(1), 0, 4)).map(|_| ()));
+        refused(block_on(c.read(Id::new(1), 0, 4)).map(|_| ()));
         foreign(&mut c, ResultCode::Ok);
-        names_both(block_on(c.read_profile(Id::new(1), 0)).map(|_| ()));
+        refused(block_on(c.read_profile(Id::new(1), 0)).map(|_| ()));
         foreign(&mut c, ResultCode::Ok);
-        names_both(block_on(c.write(Id::new(1), 0x100, &[0])));
+        refused(block_on(c.write(Id::new(1), 0x100, &[0])));
         foreign(&mut c, ResultCode::Range);
-        names_both(block_on(c.write_hold(Id::new(1), 0x100, &[0])));
+        refused(block_on(c.write_hold(Id::new(1), 0x100, &[0])));
     }
 
     #[test]
