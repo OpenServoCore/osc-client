@@ -4,6 +4,7 @@
 //! a bench can also run one at a time: [`enter`], [`list`],
 //! [`super::install`], [`super::reset_all`], [`confirm`].
 
+use std::fmt;
 use std::time::Duration;
 
 use osc_adapter_protocol::code::BusMode;
@@ -64,7 +65,8 @@ pub enum Fate {
     /// Installed, and its app reports the image's version.
     Confirmed,
     /// Installed, its version not read back: the app reported another
-    /// (`Some`), or it could not be matched to one id (`None`).
+    /// (`Some`), or it could not be matched to one id or the session stopped
+    /// before its confirm (`None`).
     Unconfirmed(Option<u16>),
     /// The install stopped. Past the erase the device waits in its
     /// bootloader; before it, the old app runs again.
@@ -214,26 +216,94 @@ pub async fn confirm<P: Pipe>(
     Ok(out)
 }
 
+/// An [`update`] that the adapter session stopped: the report of the
+/// devices judged up to the stop, and the error that stopped it.
+///
+/// A stop before the reset leaves every roster servo that took its REBOOT
+/// waiting in its bootloader, and another [`update`] does not reach them:
+/// its roster walk finds no app. The steps finish the job: `set_bus` to
+/// tinyboot at the session's rate, [`list`] the waiting bootloaders,
+/// [`super::install`] the image on each one the report does not name as
+/// installed, then [`super::reset_all`] and `set_bus` back to osc. When
+/// [`list`] finds no bootloader, the reset went out and only [`confirm`] is
+/// left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UpdateError {
+    /// The devices judged before the stop. The device whose install the
+    /// stop cut short is [`Fate::Failed`] with the error; each device
+    /// installed but not yet confirmed is [`Fate::Unconfirmed`]`(None)`.
+    pub report: Report,
+    /// The error that stopped the session.
+    pub error: Error,
+}
+
+impl fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the firmware update stopped with {} device(s) judged",
+            self.report.devices.len()
+        )
+    }
+}
+
+impl std::error::Error for UpdateError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 /// Install `image` on the `chosen` roster servos in one session with the
 /// whole fleet in its bootloader at `rate` (an osc rate, not
 /// [`super::BaudRate`]). Bootloaders off the roster are reported and left
 /// alone. The bus starts and ends in osc mode at its current rate.
-/// Per-device failures land in the [`Report`]; `Err` is the adapter session itself,
-/// after one try to return the bus to osc mode.
+/// Per-device failures land in the [`Report`]. `Err` is the adapter session
+/// itself, after one try to return the bus to osc mode, and carries the
+/// report up to the stop ([`UpdateError`] names the way to finish).
 pub async fn update<P: Pipe>(
     c: &mut Client<P>,
     image: &Image,
     chosen: &Chosen,
     rate: BaudRate,
     mut progress: impl FnMut(Progress<'_>),
-) -> Result<Report, Error> {
-    osc_mode(c)?;
-    let fleet = c.info().bps;
-    let r = session(c, image, chosen, rate, fleet, &mut progress).await;
-    if r.is_err() {
-        let _ = c.set_bus(BusMode::Osc, fleet).await;
+) -> Result<Report, UpdateError> {
+    let mut judged = Judged::default();
+    if let Err(error) = osc_mode(c) {
+        return Err(judged.stopped(error));
     }
-    r
+    let fleet = c.info().bps;
+    match session(c, image, chosen, rate, fleet, &mut progress, &mut judged).await {
+        Ok(()) => Ok(Report {
+            devices: judged.devices,
+        }),
+        Err(error) => {
+            let _ = c.set_bus(BusMode::Osc, fleet).await;
+            Err(judged.stopped(error))
+        }
+    }
+}
+
+/// A session's verdicts as they fall, and the devices installed and not
+/// yet confirmed.
+#[derive(Default)]
+struct Judged {
+    devices: Vec<Device>,
+    installed: Vec<(Vec<u8>, Id)>,
+}
+
+impl Judged {
+    fn stopped(mut self, error: Error) -> UpdateError {
+        let installed = self.installed.into_iter();
+        self.devices
+            .extend(installed.map(|(uid, id)| device(&uid, Some(id), Fate::Unconfirmed(None))));
+        UpdateError {
+            report: Report {
+                devices: self.devices,
+            },
+            error,
+        }
+    }
 }
 
 async fn session<P: Pipe>(
@@ -243,10 +313,11 @@ async fn session<P: Pipe>(
     rate: BaudRate,
     fleet: u32,
     progress: &mut impl FnMut(Progress<'_>),
-) -> Result<Report, Error> {
+    judged: &mut Judged,
+) -> Result<(), Error> {
+    let Judged { devices, installed } = judged;
     progress(Progress::Phase(Phase::Enter));
     let waiting = enter(c, rate).await?;
-    let mut devices = Vec::new();
     if let Chosen::Ids(ids) = chosen {
         for (i, &id) in ids.iter().enumerate() {
             if !ids[..i].contains(&id) && !waiting.iter().any(|f| f.id == id) {
@@ -273,7 +344,6 @@ async fn session<P: Pipe>(
     }
 
     progress(Progress::Phase(Phase::Install));
-    let mut installed = Vec::new();
     for f in &waiting {
         let uid = chip_uid(f);
         if !chosen.has(f.id) || done.contains(&uid) {
@@ -287,12 +357,15 @@ async fn session<P: Pipe>(
             })
         };
         match super::install(c, uid, image, bytes).await {
-            Ok(()) => installed.push(uid.to_vec()),
+            Ok(()) => installed.push((uid.to_vec(), f.id)),
             Err(e) if per_device(&e) => {
                 done.push(uid);
                 devices.push(device(uid, Some(f.id), Fate::Failed(e)));
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                devices.push(device(uid, Some(f.id), Fate::Failed(e.clone())));
+                return Err(e);
+            }
         }
     }
 
@@ -306,8 +379,10 @@ async fn session<P: Pipe>(
         .filter(|f| !done.contains(&chip_uid(f)))
         .copied()
         .collect();
-    devices.extend(confirm(c, &back, &installed, image.version()).await?);
-    Ok(Report { devices })
+    let uids: Vec<Vec<u8>> = installed.iter().map(|(uid, _)| uid.clone()).collect();
+    devices.extend(confirm(c, &back, &uids, image.version()).await?);
+    installed.clear();
+    Ok(())
 }
 
 fn osc_mode<P: Pipe>(c: &Client<P>) -> Result<(), Error> {

@@ -18,6 +18,8 @@ use osc_client::fake::{FakePipe, TelSample, TelemetryTick, Therm, heat_tau_s, se
 use osc_client::mgmt::{Found, Uid};
 use osc_client::pipe::{Pipe, PipeError};
 use osc_client::pos_lut::{self, INTERVALS, LutError, PosLut};
+use osc_client::protocol::envelope::HEADER;
+use osc_client::protocol::kind;
 use osc_client::protocol::request::Request;
 use osc_client::session::{AdapterInfo, Record, Session};
 use osc_client::store_state::{self, CALIB_DEFAULTS, CONFIG_DEFAULTS, UNSAVED, fault};
@@ -1249,6 +1251,73 @@ fn update_reports_a_chosen_id_nobody_has() {
     assert_eq!(report.devices, [dev(&[], Some(7), Fate::NotFound)]);
     assert!((0..2).all(|i| !c.pipe_mut().sim_mut().in_bootloader(i)));
     assert_eq!(fws(&mut c, &[1, 2]), old);
+}
+
+/// The adapter goes away once the first tinyboot ERASE is out: every send
+/// after it fails.
+struct Severed {
+    pipe: FakePipe,
+    erased: bool,
+}
+
+fn gone() -> PipeError {
+    PipeError::Io("the adapter is gone".into())
+}
+
+impl Pipe for Severed {
+    async fn send(&mut self, bytes: &[u8]) -> Result<(), PipeError> {
+        if self.erased {
+            return Err(gone());
+        }
+        // A TB_EXCHANGE body opens with expect(1) and window_us(4), then cmd.
+        self.erased = bytes[2] == kind::TB_EXCHANGE
+            && bytes[HEADER + 5] == tinyboot_protocol::Cmd::Erase as u8;
+        self.pipe.send(bytes).await
+    }
+
+    async fn recv(&mut self) -> Result<Vec<u8>, PipeError> {
+        self.pipe.recv().await
+    }
+
+    async fn pause(&mut self, d: Duration) {
+        self.pipe.pause(d).await
+    }
+}
+
+#[test]
+fn an_update_that_loses_the_adapter_after_an_erase_returns_the_report_so_far() {
+    let pipe = Severed {
+        pipe: FakePipe::new(BaudRate::B1000000, &[1, 2, 3]),
+        erased: false,
+    };
+    let mut c = Client::connect(pipe).expect("connect");
+    let sim = c.pipe_mut().pipe.sim_mut();
+    sim.start_in_bootloader(2);
+    let uids: Vec<Vec<u8>> = (0..3).map(|i| sim.servo_uid(i)[..12].to_vec()).collect();
+    let v = tinyboot_protocol::pack_version(1, 2, 3);
+    let e = c
+        .boot_update(
+            &image(1002, BOARD, v),
+            &Chosen::Ids(vec![Id::new(1), Id::new(7)]),
+            BaudRate::B500000,
+            |_| {},
+        )
+        .expect_err("the adapter is gone");
+    let lost = Error::Pipe(gone());
+    assert_eq!(e.error, lost);
+    assert_eq!(
+        e.report.devices,
+        [
+            dev(&[], Some(7), Fate::NotFound),
+            dev(&uids[2], None, Fate::Waiting),
+            dev(&uids[0], Some(1), Fate::Failed(lost)),
+        ]
+    );
+    let sim = c.pipe_mut().pipe.sim_mut();
+    assert!(
+        (0..3).all(|i| sim.in_bootloader(i)),
+        "no reset went out: every bootloader still waits"
+    );
 }
 
 #[test]

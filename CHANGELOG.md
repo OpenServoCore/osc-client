@@ -8,7 +8,7 @@ The first release.
 - `session`: requests and response records of the OSC adapter protocol, version 1, over the [osc-adapter-protocol](https://github.com/OpenServoCore/osc-adapter-protocol) crate, which `protocol` re-exports. `connect` refuses an adapter of another protocol version and names both versions. `enter_bootloader`, also in `blocking`, hands an adapter of any version to its bootloader through the stable core alone.
 - The OSC protocol calls: ping, read, write (also held and with no reply), the group reads and writes, COMMIT, profile reads and the raw exchange.
 - `mgmt`: discovery by UID, ASSIGN, the bus rate search, the fleet baud change, the rescue sweep, CAL with its readback, SAVE, REBOOT and FACTORY.
-- `boot`: the tinyboot commands over the adapter, and the firmware install of an image on a fleet.
+- `boot`: the tinyboot commands over the adapter, and the firmware install of an image on a fleet. An update that the adapter session stops returns the report up to the stop with the error (`UpdateError`), and its documentation names the steps that finish the job.
 - `common`: the identity and health views of the common register blocks, and the table layout check, which answers `Error::Layout` for a servo of another layout.
 - `descriptor`: parsing, selection and value coding of descriptor JSON that the caller supplies.
 - `store_state`, `calib` and `pos_lut`: the stored state and refused modes, the gear class, and the position table read and write.
