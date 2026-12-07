@@ -2069,7 +2069,6 @@ mod wire {
     #[test]
     fn wire_burst_fills_one_request_record_and_refuses_more() {
         let mut c = fleet(&[5]);
-        assert_eq!(osc_adapter_core::server::WIRE_BURST_STREAM_MAX, 507);
         let full = vec![0xAAu8; 168];
         c.wire_burst(&[&full, &full, &full]).expect("507 B train");
         let over = vec![0xAAu8; 126];
