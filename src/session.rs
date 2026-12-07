@@ -70,7 +70,10 @@ impl Session {
         if self.next_seq == rec::SEQ_NONE {
             self.next_seq = 0;
         }
-        out.extend_from_slice(&((rec::HEADER - 2 + body.len()) as u16).to_le_bytes());
+        // A body too long for `len` saturates it: no adapter takes a record
+        // that long, so it is refused whole, never read as a shorter one.
+        let len = u16::try_from(rec::HEADER - 2 + body.len()).unwrap_or(u16::MAX);
+        out.extend_from_slice(&len.to_le_bytes());
         out.push(kind);
         out.extend_from_slice(&seq.to_le_bytes());
         out.extend_from_slice(body);
@@ -444,6 +447,28 @@ mod tests {
                 0x00
             ]
         );
+    }
+
+    /// A `len` that wrapped would name a shorter record and turn the rest of
+    /// the body into records of its own.
+    #[test]
+    fn a_body_past_the_len_field_does_not_wrap_it() {
+        let mut s = Session::new();
+        let mut out = Vec::new();
+        let data = vec![0u8; 65536 - 3 - 11 + 5];
+        s.encode_submit(
+            &mut out,
+            &Command::TbExchange {
+                cmd: 2,
+                addr: 0,
+                flags: 0,
+                data: &data,
+                expect: TbExpect::None,
+                window_us: 0,
+            },
+        );
+        assert!(out.len() - 2 > u16::MAX as usize);
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), u16::MAX);
     }
 
     #[test]

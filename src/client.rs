@@ -170,6 +170,7 @@ impl<P: Pipe> Client<P> {
             anchor: Default::default(),
             info: LinkInfo {
                 ticks_per_us: 1,
+                max_request: u16::MAX,
                 ..Default::default()
             },
             guard: DEFAULT_GUARD,
@@ -252,11 +253,16 @@ impl<P: Pipe> Client<P> {
     /// Send one encoded request and gather it to its DONE: the FRAMEs on
     /// its seq (as `slot, frame`), then the DONE's result. An ERROR on the
     /// seq, or the framing ERROR no seq owns, is the adapter refusing it.
+    /// A record past INFO `max_request` is refused as `MALFORMED` and not
+    /// sent: the adapter would take it as a framing breach (link sec 3.3).
     pub(crate) async fn request(
         &mut self,
         out: &[u8],
         tag: Tag,
     ) -> Result<(Vec<(u8, Vec<u8>)>, Vec<u8>), Error> {
+        if out.len() > self.info.max_request as usize {
+            return Err(Error::Link(LinkError::Rejected(RejectReason::Malformed)));
+        }
         self.read_off_outstanding().await?;
         self.pipe.send(out).await?;
         self.outstanding = Some(tag);
@@ -646,7 +652,8 @@ impl<P: Pipe> Client<P> {
     /// One tinyboot frame, sent with no break (link sec 7). `window` is the
     /// whole reply allowance in whole microseconds, saturating; zero for
     /// [`TbExpect::None`]. The pipe guard must exceed it. `addr` is 24 bits
-    /// on the wire; a wider one is refused as `MALFORMED`, never truncated.
+    /// on the wire; a wider one is refused as `MALFORMED`, never truncated,
+    /// and so is a frame whose record passes INFO `max_request`.
     pub async fn tb_exchange(
         &mut self,
         expect: TbExpect,
@@ -786,6 +793,40 @@ mod tests {
             assert_eq!(block_on(c.set_bus(BusMode::Osc, 2_000_000)), Ok(()));
         }
         assert_eq!(c.pipe_mut().replies_left(), 0);
+    }
+
+    /// A TB_EXCHANGE record is 15 bytes plus its data.
+    #[test]
+    fn a_request_past_max_request_is_refused_unsent_and_the_session_lives_on() {
+        let mut c = block_on(Client::connect(Scripted::new())).unwrap();
+        assert_eq!(c.info().max_request, 512);
+        let tb = |c: &mut Client<Scripted>, n: usize| {
+            block_on(c.tb_exchange(TbExpect::None, Duration::ZERO, 2, 0, 0, &vec![0; n]))
+        };
+        assert_eq!(
+            tb(&mut c, 498).err(),
+            Some(Error::Link(LinkError::Rejected(RejectReason::Malformed)))
+        );
+        assert_eq!(c.pipe_mut().sent.len(), 1, "only GET_INFO went out");
+        assert!(tb(&mut c, 497).is_ok());
+        assert_eq!(c.pipe_mut().sent.last().map(Vec::len), Some(512));
+        assert_eq!(block_on(c.set_bus(BusMode::Osc, 1_000_000)), Ok(()));
+    }
+
+    #[test]
+    fn a_record_too_long_for_its_len_field_is_refused_unsent() {
+        let mut c = block_on(Client::connect(Scripted::with_info(LinkInfo {
+            ticks_per_us: 1,
+            max_request: u16::MAX,
+            ..Default::default()
+        })))
+        .unwrap();
+        let data = vec![0u8; 65536 - 3 - 11 + 5];
+        assert_eq!(
+            block_on(c.tb_exchange(TbExpect::None, Duration::ZERO, 2, 0, 0, &data)).err(),
+            Some(Error::Link(LinkError::Rejected(RejectReason::Malformed)))
+        );
+        assert_eq!(c.pipe_mut().sent.len(), 1, "only GET_INFO went out");
     }
 
     #[test]
