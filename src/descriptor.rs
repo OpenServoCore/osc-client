@@ -1,5 +1,5 @@
 //! Device descriptors: the firmware's exported table description
-//! (descriptors/<model>/<major>.<minor>.json, format 2) mapping register
+//! (`descriptors/<model>/<major>.<minor>.json`, format 2) mapping register
 //! names to addresses, widths, access and value kinds. Nothing is compiled
 //! in: the caller supplies the JSON text (a CLI embeds its copy, a GUI
 //! fetches the file for the model and version the servo reports) and this

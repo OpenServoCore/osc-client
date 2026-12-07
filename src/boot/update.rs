@@ -126,7 +126,8 @@ fn sweep_rates() -> Vec<BaudRate> {
 }
 
 /// Every app on the wire and the rate it answered at: a root ENUM probe at
-/// each rate of [`sweep_rates`], the roster walk only where one answers.
+/// each catalog rate and the rescue rate, the roster walk only where one
+/// answers.
 /// The bus starts and ends in osc mode at its current rate.
 pub async fn apps<P: Pipe>(c: &mut Client<P>) -> Result<Vec<(BaudRate, Found)>, Error> {
     osc_mode(c)?;
