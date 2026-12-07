@@ -18,6 +18,9 @@ pub(crate) struct Scripted {
     pub pend_once: bool,
     /// Each `recv` waits this long before it delivers.
     pub delay: Duration,
+    /// Status frames (`id inst payload`): each OSC_EXCHANGE delivers the
+    /// next one as its FRAME ahead of its DONE.
+    pub frames: VecDeque<Vec<u8>>,
 }
 
 impl Scripted {
@@ -37,6 +40,7 @@ impl Scripted {
             replies: VecDeque::new(),
             pend_once: false,
             delay: Duration::ZERO,
+            frames: VecDeque::new(),
         }
     }
 
@@ -48,7 +52,8 @@ impl Scripted {
 
 impl Pipe for Scripted {
     /// GET_INFO answers the INFO, SET_BUS echoes its body, an exchange
-    /// completes with no frames, anything else answers an empty DONE.
+    /// completes with the next scripted frame if any, anything else answers
+    /// an empty DONE.
     async fn send(&mut self, bytes: &[u8]) -> Result<(), PipeError> {
         self.sent.push(bytes.to_vec());
         let (kind, seq, body) = (
@@ -58,6 +63,18 @@ impl Pipe for Scripted {
         );
         let info = self.info;
         let mut buf = [0u8; 128];
+        let frame = match kind {
+            rec::OSC_EXCHANGE => self.frames.pop_front(),
+            _ => None,
+        };
+        if let Some(f) = &frame {
+            let len = (rec::HEADER - 2 + 1 + f.len()) as u16;
+            let [l0, l1] = len.to_le_bytes();
+            let [s0, s1] = seq.to_le_bytes();
+            let mut r = vec![l0, l1, rec::FRAME, s0, s1, 0];
+            r.extend_from_slice(f);
+            self.replies.push_back(r);
+        }
         let done = match kind {
             rec::GET_INFO => rec::done(&mut buf, seq, kind, |d| info.write(d)),
             rec::SET_BUS => rec::done(&mut buf, seq, kind, |d| {
@@ -68,7 +85,7 @@ impl Pipe for Scripted {
                 ExchangeResult {
                     outcome: Outcome::Complete,
                     tick: 0,
-                    frames: 0,
+                    frames: frame.is_some() as u16,
                     garble: 0,
                     trailing: false,
                     laps: 0,
