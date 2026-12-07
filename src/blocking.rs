@@ -10,7 +10,7 @@ use osc_servo_abi::baud::BaudRate;
 
 use crate::boot::{
     self, BootDevice, BootInfo, Chosen, Device, Image, Progress, Report, ResetFlags, Selected,
-    WriteFlags,
+    UpdateError, WriteFlags,
 };
 use crate::calib::{self, GearClass};
 use crate::client::{Chain, Ping, Reply, StreamReply, TbReply};
@@ -300,7 +300,7 @@ impl<P: Pipe> Client<P> {
         chosen: &Chosen,
         rate: BaudRate,
         progress: impl FnMut(Progress<'_>),
-    ) -> Result<Report, Error> {
+    ) -> Result<Report, UpdateError> {
         block_on(boot::update(&mut self.0, image, chosen, rate, progress))
     }
 
