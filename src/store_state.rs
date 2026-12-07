@@ -156,11 +156,17 @@ pub async fn read<P: Pipe>(c: &mut Client<P>, id: Id, d: &Descriptor) -> Result<
     c.check_layout(id).await?;
     let refused = field(d, "refused_modes")?;
     let code = field(d, "fault_code")?;
+    let end = |f: &crate::descriptor::Field| {
+        f.addr
+            .checked_add(f.width)
+            .ok_or_else(|| Error::Descriptor(format!("{} in {} ends past 0xFFFF", f.name, d.model)))
+    };
     let lo = table::addr::telemetry::common::STATUS_FLAGS;
-    let hi = refused.end().max(code.end());
+    let hi = end(refused)?.max(end(code)?);
     let b = c.read_span(id, lo, hi).await?;
     let at = |addr: u16| {
-        b.get((addr - lo) as usize)
+        addr.checked_sub(lo)
+            .and_then(|i| b.get(i as usize))
             .copied()
             .ok_or_else(|| Error::Link(LinkError::Desync("short stored state".into())))
     };

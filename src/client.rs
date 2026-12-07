@@ -182,7 +182,9 @@ impl<P: Pipe> Client<P> {
         let mut out = Vec::new();
         let tag = c.session.encode_get_info(&mut out);
         let result = c.request_done(&out, tag).await?;
-        c.info = LinkInfo::parse(&result).ok_or(LinkError::Malformed)?;
+        c.info = LinkInfo::parse(&result)
+            .filter(|i| i.ticks_per_us != 0)
+            .ok_or(LinkError::Malformed)?;
         Ok(c)
     }
 
@@ -793,6 +795,19 @@ mod tests {
             assert_eq!(block_on(c.set_bus(BusMode::Osc, 2_000_000)), Ok(()));
         }
         assert_eq!(c.pipe_mut().replies_left(), 0);
+    }
+
+    #[test]
+    fn an_info_with_no_tick_rate_is_malformed() {
+        let pipe = Scripted::with_info(LinkInfo {
+            ticks_per_us: 0,
+            max_request: 512,
+            ..Default::default()
+        });
+        assert_eq!(
+            block_on(Client::connect(pipe)).err(),
+            Some(Error::Link(LinkError::Malformed))
+        );
     }
 
     /// A TB_EXCHANGE record is 15 bytes plus its data.
