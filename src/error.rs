@@ -16,6 +16,7 @@ use crate::pipe::PipeError;
 use crate::pos_lut::LutError;
 
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
     Pipe(PipeError),
     Link(LinkError),
@@ -79,6 +80,7 @@ pub enum Invalid {
 
 /// The adapter protocol's errors (adapter-protocol secs 3 and 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LinkError {
     /// The adapter answered ERROR (adapter-protocol sec 3.4).
     Rejected(ErrorCode),

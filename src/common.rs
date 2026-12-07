@@ -28,6 +28,7 @@ const COUNTERS_LEN: u16 =
 
 /// CONFIG-COMMON identity front (RO).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Identity {
     pub model: u16,
     pub fw: u16,
@@ -37,6 +38,7 @@ pub struct Identity {
 
 /// TELEMETRY-COMMON front: alarm, unsaved, applied trim, transport counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Health {
     /// The protocol sec 4.3 alarm register - nonzero is what sets ALERT.
     pub fault_flags: u8,

@@ -12,7 +12,6 @@ use osc_client::boot::{
     Selected, Status, WriteFlags,
 };
 use osc_client::calib::GearClass;
-use osc_client::common::{Health, Identity};
 use osc_client::cyclic::{Cycle, Group, Telemetry};
 use osc_client::descriptor::{Descriptor, Value, encode};
 use osc_client::fake::{FakePipe, TelSample, TelemetryTick, Therm, heat_tau_s, seed};
@@ -755,19 +754,15 @@ fn firmware_update_round_trip() {
             garble: 0,
         }
     );
-    assert_eq!(
-        c.boot_info().expect("info"),
-        BootInfo {
-            capacity: 58_112,
-            erase_size: 256,
-            boot_version: tinyboot_protocol::pack_version(0, 1, 0),
-            app_version: 0xFFFF,
-            mode: 0,
-            boot_baud: tinyboot_protocol::BaudRate::B500000 as u8,
-            compat: tinyboot_protocol::compat_key("osc-dev-v006"),
-            max_payload: 240,
-        }
-    );
+    let mut info = BootInfo::default();
+    info.capacity = 58_112;
+    info.erase_size = 256;
+    info.boot_version = tinyboot_protocol::pack_version(0, 1, 0);
+    info.app_version = 0xFFFF;
+    info.boot_baud = tinyboot_protocol::BaudRate::B500000 as u8;
+    info.compat = tinyboot_protocol::compat_key("osc-dev-v006");
+    info.max_payload = 240;
+    assert_eq!(c.boot_info().expect("info"), info);
 
     let v = tinyboot_protocol::pack_version(1, 2, 3);
     let img = boot_image(298, "osc-dev-v006", v);
@@ -1046,11 +1041,7 @@ fn chip_uid(c: &mut Client<FakePipe>, i: usize) -> Vec<u8> {
 }
 
 fn dev(uid: &[u8], id: Option<u8>, fate: Fate) -> Device {
-    Device {
-        uid: uid.to_vec(),
-        id: id.map(Id::new),
-        fate,
-    }
+    Device::new(uid.to_vec(), id.map(Id::new), fate)
 }
 
 fn fws(c: &mut Client<FakePipe>, ids: &[u8]) -> Vec<u16> {
@@ -1094,18 +1085,16 @@ fn update_installs_the_chosen_and_returns_the_fleet() {
                     written,
                     total,
                 } if written == total => done.push((uid.to_vec(), total)),
-                Progress::Bytes { .. } => {}
+                _ => {}
             },
         )
         .expect("update");
     assert_eq!(
-        report,
-        Report {
-            devices: vec![
-                dev(&a, Some(1), Fate::Confirmed),
-                dev(&b, Some(2), Fate::Confirmed),
-            ],
-        }
+        report.devices,
+        [
+            dev(&a, Some(1), Fate::Confirmed),
+            dev(&b, Some(2), Fate::Confirmed),
+        ]
     );
     use Phase::*;
     assert_eq!(phases, [Enter, Walk, Install, Reset, Confirm]);
@@ -1281,14 +1270,11 @@ fn identity_decodes_the_config_front() {
         t.identity.common.firmware_version
     });
     let got = c.identity(Id::new(5)).expect("identity");
+    // The model is the sim's registry identity, fw osc_servo_core's
+    // FIRMWARE_VERSION.
     assert_eq!(
-        got,
-        Identity {
-            model: MODEL_OSC_SERVO, // the sim mirrors the servo's registry identity
-            fw,                     // osc_servo_core::FIRMWARE_VERSION
-            hw: 3,
-            capabilities: 0x8000_0001,
-        }
+        (got.model, got.fw, got.hw, got.capabilities),
+        (MODEL_OSC_SERVO, fw, 3, 0x8000_0001)
     );
 }
 
@@ -1305,14 +1291,14 @@ fn health_reads_the_telemetry_front_and_tracks_dirty() {
     // mistake that for an error.
     let got = c.health(Id::new(5)).expect("health");
     assert_eq!(
-        got,
-        Health {
-            fault_flags: 0x04,
-            unsaved: false,
-            trim_steps: -3,
-            crc_fail_count: 7,
-            framing_drop_count: 9,
-        }
+        (
+            got.fault_flags,
+            got.unsaved,
+            got.trim_steps,
+            got.crc_fail_count,
+            got.framing_drop_count
+        ),
+        (0x04, false, -3, 7, 9)
     );
     c.write(
         Id::new(5),
