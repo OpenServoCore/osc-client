@@ -1,8 +1,8 @@
 use std::time::Duration;
 
+use osc_client::adapter_protocol::request::Request;
 use osc_client::blocking::Client;
 use osc_client::fake::FakePipe;
-use osc_client::protocol::request::Request;
 use osc_client::session::{Record, Session};
 use osc_client::{BaudRate, Id, Inst, Opcode, Outcome, ResultCode, StreamReply};
 use osc_integration::sim::{Source, expect_tel_payload, status};
@@ -149,7 +149,7 @@ fn reopen_mid_burst_cancels_it_and_the_next_frame_waits_for_quiet() {
     };
     assert_eq!((seq, kind), (ping.seq, ping.kind));
     assert_eq!(
-        osc_client::protocol::result::Exchange::parse(&result).map(|x| x.outcome),
+        osc_client::adapter_protocol::result::Exchange::parse(&result).map(|x| x.outcome),
         Ok(Outcome::Complete)
     );
     assert_eq!(s.next_record(), Ok(None), "no burst frame leaked");

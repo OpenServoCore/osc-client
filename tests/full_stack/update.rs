@@ -1,12 +1,12 @@
 use std::time::Duration;
 
+use osc_client::adapter_protocol::envelope::HEADER;
+use osc_client::adapter_protocol::kind;
 use osc_client::blocking::Client;
 use osc_client::boot::{BootUid, Chosen, Device, Fate, Image, Phase, Progress, Report, TbStatus};
 use osc_client::fake::FakePipe;
 use osc_client::mgmt::{Found, Uid};
 use osc_client::pipe::{Pipe, PipeError};
-use osc_client::protocol::envelope::HEADER;
-use osc_client::protocol::kind;
 use osc_client::{BaudRate, BusMode, Error, Id};
 
 use crate::support::{BOARD, fleet, image};
