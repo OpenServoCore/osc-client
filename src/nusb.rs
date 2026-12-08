@@ -24,48 +24,149 @@ pub struct NusbPipe {
     rx: Queue<RequestBuffer>,
 }
 
+/// An adapter on the bus, as [`NusbPipe::list`] finds it: what tells two
+/// adapters apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AdapterPort {
+    /// The USB serial number, the name [`NusbPipe::open_serial`] takes;
+    /// none when the device reports none.
+    pub serial: Option<String>,
+    /// The USB bus number.
+    pub bus: u8,
+    /// The device address on that bus. It changes when the adapter is
+    /// plugged in again.
+    pub address: u8,
+    /// The USB link speed: `low`, `full`, `high`, `super`, `super+` or
+    /// `other`; none when the system does not report it.
+    pub speed: Option<&'static str>,
+}
+
 impl NusbPipe {
     /// Find and claim the first adapter on the bus. Other devices share the
     /// test PID, so the interface class decides (adapter-protocol sec 11.1).
     pub fn open() -> Result<Self, PipeError> {
-        let io = |e: String| PipeError::Io(e);
         let mut skipped = None;
-        let mut found = None;
-        for di in nusb::list_devices()
-            .map_err(|e| io(e.to_string()))?
-            .filter(|d| d.vendor_id() == VID && d.product_id() == PID)
-        {
-            match di.open() {
-                Ok(d) if speaks_the_protocol(&d) => {
-                    found = Some(d);
-                    break;
-                }
-                Ok(_) => skipped = Some(NOT_AN_ADAPTER.to_string()),
-                Err(e) => skipped = Some(e.to_string()),
+        for found in candidates()? {
+            match found {
+                Ok((_, device)) => return claim(device),
+                Err(why) => skipped = Some(why),
             }
         }
-        let device = found.ok_or_else(|| {
-            io(match skipped {
-                Some(why) => format!("no OSC adapter on the bus: {VID:04x}:{PID:04x} {why}"),
-                None => format!("no OSC adapter ({VID:04x}:{PID:04x}) on the bus"),
+        Err(PipeError::Io(match skipped {
+            Some(why) => format!("no OSC adapter on the bus: {VID:04x}:{PID:04x} {why}"),
+            None => format!("no OSC adapter ({VID:04x}:{PID:04x}) on the bus"),
+        }))
+    }
+
+    /// Every adapter on the bus, found by the same test as [`open`](Self::open).
+    /// Nothing is claimed. A device that the system does not let the program
+    /// open is not listed.
+    pub fn list() -> Result<Vec<AdapterPort>, PipeError> {
+        Ok(candidates()?
+            .filter_map(Result::ok)
+            .map(|(info, _)| AdapterPort {
+                serial: info.serial_number().map(String::from),
+                bus: info.bus_number(),
+                address: info.device_address(),
+                speed: info.speed().map(speed_name),
             })
-        })?;
-        // Vendor-class device: no OS driver configures it, so pick config 1
-        // ourselves before claiming (WinUSB does it for us and refuses the
-        // call). A refusal here is a dead or busy device.
-        #[cfg(not(windows))]
-        device
-            .set_configuration(1)
-            .map_err(|e| io(format!("set_configuration(1): {e}")))?;
-        let interface = device
-            .claim_interface(INTERFACE)
-            .map_err(|e| io(e.to_string()))?;
-        open_session(&interface)?;
-        let mut rx = interface.bulk_in_queue(EP_IN);
-        while rx.pending() < IN_DEPTH {
-            rx.submit(RequestBuffer::new(IN_CAP));
+            .collect())
+    }
+
+    /// Find and claim the one adapter whose USB serial number is `serial`.
+    /// None is an error that lists the serial numbers on the bus, and so are
+    /// several alike.
+    pub fn open_serial(serial: &str) -> Result<Self, PipeError> {
+        let mut skipped = None;
+        let mut found = Vec::new();
+        for candidate in candidates()? {
+            match candidate {
+                Ok(adapter) => found.push(adapter),
+                Err(why) => skipped = Some(why),
+            }
         }
-        Ok(Self { interface, rx })
+        match pick(found, |(info, _)| info.serial_number(), serial) {
+            Ok((_, device)) => claim(device),
+            // A device that cannot be opened may be the one asked for.
+            Err(PipeError::Io(e)) => Err(PipeError::Io(match skipped {
+                Some(why) => format!("{e}; a device on {VID:04x}:{PID:04x} was skipped: {why}"),
+                None => e,
+            })),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// The devices on the adapter's IDs, each opened and tested: the adapter,
+/// or why it is not one.
+fn candidates()
+-> Result<impl Iterator<Item = Result<(nusb::DeviceInfo, nusb::Device), String>>, PipeError> {
+    Ok(nusb::list_devices()
+        .map_err(|e| PipeError::Io(e.to_string()))?
+        .filter(|d| d.vendor_id() == VID && d.product_id() == PID)
+        .map(|info| match info.open() {
+            Ok(d) if speaks_the_protocol(&d) => Ok((info, d)),
+            Ok(_) => Err(NOT_AN_ADAPTER.to_string()),
+            Err(e) => Err(e.to_string()),
+        }))
+}
+
+/// The one adapter of `found` whose serial number is `serial`.
+fn pick<T>(
+    found: Vec<T>,
+    serial_of: impl Fn(&T) -> Option<&str>,
+    serial: &str,
+) -> Result<T, PipeError> {
+    let seen: Vec<&str> = found
+        .iter()
+        .map(|t| serial_of(t).unwrap_or("(no serial number)"))
+        .collect();
+    let seen = if seen.is_empty() {
+        "none".to_string()
+    } else {
+        seen.join(", ")
+    };
+    let mut hits = found.into_iter().filter(|t| serial_of(t) == Some(serial));
+    match (hits.next(), hits.next()) {
+        (Some(t), None) => Ok(t),
+        (None, _) => Err(PipeError::Io(format!(
+            "no OSC adapter with serial number {serial} on the bus; adapters seen: {seen}"
+        ))),
+        (Some(_), Some(_)) => Err(PipeError::Io(format!(
+            "several OSC adapters have serial number {serial}; adapters seen: {seen}"
+        ))),
+    }
+}
+
+fn claim(device: nusb::Device) -> Result<NusbPipe, PipeError> {
+    let io = |e: String| PipeError::Io(e);
+    // Vendor-class device: no OS driver configures it, so pick config 1
+    // ourselves before claiming (WinUSB does it for us and refuses the
+    // call). A refusal here is a dead or busy device.
+    #[cfg(not(windows))]
+    device
+        .set_configuration(1)
+        .map_err(|e| io(format!("set_configuration(1): {e}")))?;
+    let interface = device
+        .claim_interface(INTERFACE)
+        .map_err(|e| io(e.to_string()))?;
+    open_session(&interface)?;
+    let mut rx = interface.bulk_in_queue(EP_IN);
+    while rx.pending() < IN_DEPTH {
+        rx.submit(RequestBuffer::new(IN_CAP));
+    }
+    Ok(NusbPipe { interface, rx })
+}
+
+fn speed_name(s: nusb::Speed) -> &'static str {
+    match s {
+        nusb::Speed::Low => "low",
+        nusb::Speed::Full => "full",
+        nusb::Speed::High => "high",
+        nusb::Speed::Super => "super",
+        nusb::Speed::SuperPlus => "super+",
+        _ => "other",
     }
 }
 
@@ -174,6 +275,37 @@ mod tests {
         assert!(!is([0xFF, 0x00, 0x00]), "an adapter with older firmware");
         assert!(!is([0xFF, 0x4F, 0x01]));
         assert!(!is([0x02, 0x4F, 0x00]));
+    }
+
+    fn picked(found: &[Option<&'static str>], serial: &str) -> Result<usize, String> {
+        let indexed: Vec<_> = found.iter().copied().enumerate().collect();
+        pick(indexed, |&(_, s)| s, serial)
+            .map(|(i, _)| i)
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn the_serial_number_picks_the_one_adapter() {
+        assert_eq!(picked(&[Some("A1"), None, Some("B2")], "B2"), Ok(2));
+        assert_eq!(picked(&[Some("A1")], "A1"), Ok(0));
+    }
+
+    #[test]
+    fn no_adapter_with_the_serial_number_lists_those_seen() {
+        let e = picked(&[Some("A1"), None], "B2").unwrap_err();
+        assert!(e.contains("no OSC adapter with serial number B2"), "{e}");
+        assert!(e.ends_with("adapters seen: A1, (no serial number)"), "{e}");
+        let e = picked(&[], "B2").unwrap_err();
+        assert!(e.ends_with("adapters seen: none"), "{e}");
+    }
+
+    #[test]
+    fn several_adapters_alike_are_refused() {
+        let e = picked(&[Some("A1"), Some("A1")], "A1").unwrap_err();
+        assert!(
+            e.contains("several OSC adapters have serial number A1"),
+            "{e}"
+        );
     }
 
     #[test]

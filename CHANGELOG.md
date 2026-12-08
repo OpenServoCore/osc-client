@@ -14,7 +14,7 @@ The first release.
 - `store_state`, `calib` and `pos_lut`: the stored state and refused modes, the gear class, and the position table read and write.
 - `cyclic`: `Cycle`, the hot loop of held group writes, one COMMIT and a telemetry group read, which `Client::step` runs.
 - A count of bytes is a `u16` in every call. Where the wire carries the count in one byte, a larger count answers `Invalid::OutOfRange`, and the client sends nothing.
-- `pipe::Pipe`, the transport, with the carrier contract a transport meets. The USB pipes match the adapter by its vendor and product IDs and its interface class `ff/4f/00`.
+- `pipe::Pipe`, the transport, with the carrier contract a transport meets. The USB pipes match the adapter by its vendor and product IDs and its interface class `ff/4f/00`. `nusb::NusbPipe::list` lists the adapters on the bus with their USB serial numbers, and `NusbPipe::open_serial` opens the one with a given serial number.
 - `Error`, by the layer that produced it: the pipe, the client's refusal of an input before any byte is sent (`Invalid`), the adapter protocol (`LinkError`, with `Version` for an adapter of another protocol version), a reply of another shape than the call expects (`UnexpectedReply`), the timeout, the servo's result code, tinyboot, the descriptor, the position table, the install and the table layout.
 - The errors and the results the library builds are `#[non_exhaustive]`. `BootInfo`, `TbReply`, `StoreState` and `boot::Report` implement `Default`, and `boot::Device::new` builds a device, so a program can build one by hand.
 - The crates whose types are in the API are re-exported: `abi` (osc-servo-abi), `protocol` (osc-protocol) and `adapter_protocol` (osc-adapter-protocol).
