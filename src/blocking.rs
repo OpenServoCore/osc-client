@@ -1,5 +1,5 @@
 //! Blocking facade: every async method wrapped in `block_on`, one for one.
-//! The async core stays the single implementation.
+//! The module does not exist on wasm32 targets.
 
 use std::time::Duration;
 

@@ -48,8 +48,10 @@ pub enum Error {
     /// A firmware install the host stopped.
     Install(InstallError),
     /// The servo runs firmware of another table layout than this host's
-    /// protocol block constants (`osc_servo_abi::table::LAYOUT_MINOR`): no
-    /// block was read or written. The firmware update reaches it.
+    /// protocol block constants (`osc_servo_abi::table::LAYOUT_MAJOR` and
+    /// `LAYOUT_MINOR`, matched as [`crate::layout_matches`] states). No block
+    /// was read or written, though one PING may have been sent to learn the
+    /// firmware version. The firmware update reaches it.
     Layout {
         /// The packed version the servo reported.
         fw: u16,

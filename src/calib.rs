@@ -7,8 +7,8 @@ use crate::descriptor::Descriptor;
 use crate::error::Error;
 use crate::pipe::Pipe;
 
-/// `gear_class`: the gear train's material, written by `osc-ident`'s rules
-/// from the nameplate. A byte outside the known codes reads `Unknown`, as a
+/// `gear_class`: the gear train's material, which calibration sets from the
+/// servo's nameplate. A byte outside the known codes reads `Unknown`, as a
 /// never-calibrated servo's 0 does.
 pub use osc_servo_abi::table::GearClass;
 

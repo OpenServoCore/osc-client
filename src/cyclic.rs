@@ -1,8 +1,11 @@
 //! The hot loop as a mechanism: configure a [`Cycle`] once,
 //! then [`Client::step`] forever - GWRITE(HOLD) per group, one COMMIT so the
-//! fleet applies in the same instant, then the telemetry GREAD. The chain is
-//! the implicit ack: a rejected write surfaces as ALERT on that servo's
-//! status. Pacing is the caller's; there is no timer here.
+//! fleet applies in the same instant, then the telemetry GREAD. A group write
+//! gets no reply. A servo that refuses its part of one stages nothing, and
+//! no status reports the refusal. The ALERT flag of its status in the
+//! telemetry chain shows device alarms only (protocol sec 4.3). A read of the
+//! written registers shows whether a write took effect. The caller paces the
+//! steps. The module has no timer.
 
 use osc_protocol::wire::Id;
 

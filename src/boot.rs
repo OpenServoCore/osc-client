@@ -246,8 +246,7 @@ impl<P: Pipe> Client<P> {
     /// Selects every device, then resets them all to the app at once, so no
     /// app hears a tinyboot byte after its own reset. The replies collide,
     /// and none is read, so a refusal is not reported. A device in the middle
-    /// of an update, or one with no app, refuses and keeps waiting
-    /// (tinyboot-core 0.6.2).
+    /// of an update, or one with no app, refuses and keeps waiting.
     pub async fn boot_reset_all(&mut self) -> Result<(), Error> {
         let bps = self.info().bps;
         let (seed, bits) = (0, 0);

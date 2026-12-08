@@ -46,8 +46,9 @@ pub struct AdapterPort {
 }
 
 impl NusbPipe {
-    /// Find and claim the first adapter on the bus. Other devices share the
-    /// test PID, so the interface class decides (adapter-protocol sec 11.1).
+    /// Find and claim the first adapter on the bus. The adapter uses the
+    /// shared test USB ID 1209:0001, which other devices also use, so the
+    /// interface class decides (adapter-protocol sec 11.1).
     pub fn open() -> Result<Self, PipeError> {
         let mut skipped = None;
         for found in candidates()? {

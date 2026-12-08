@@ -1,9 +1,12 @@
 //! Device descriptors: the firmware's exported table description
 //! (`descriptors/<model>/<major>.<minor>.json`, format 2) mapping register
-//! names to addresses, widths, access and value kinds. Nothing is compiled
-//! in: the caller supplies the JSON text (a CLI embeds its copy, a GUI
-//! fetches the file for the model and version the servo reports) and this
-//! module parses, selects and codes values.
+//! names to addresses, widths, access and value kinds. This module parses
+//! descriptors, selects one for a servo and codes values. The caller
+//! supplies the JSON text. [`crate::abi`] ships the descriptors of the
+//! layouts it knows: [`abi::descriptors::CURRENT`](crate::abi::descriptors::CURRENT)
+//! for its own layout and [`abi::descriptors::ALL`](crate::abi::descriptors::ALL)
+//! for every one. A program can also load the file for the model and version
+//! the servo reports.
 
 use std::fmt;
 
@@ -94,7 +97,9 @@ pub enum Kind {
     Int,
     /// One byte, nonzero for true.
     Bool,
-    /// An unsigned code of 1, 2 or 4 bytes that `variants` names.
+    /// An unsigned little-endian code of 1, 2 or 4 bytes that `variants`
+    /// names. In every width the code is 0 to 255, the range of
+    /// [`Variant::value`] and [`Value::Enum`].
     Enum,
     /// Raw bytes.
     Bytes,
@@ -105,7 +110,7 @@ pub enum Kind {
 pub struct Variant {
     /// The name.
     pub name: String,
-    /// Discriminants are u8 by construction (the derive requires repr(u8)).
+    /// The code the field holds for this name, 0 to 255.
     pub value: u8,
 }
 
@@ -316,7 +321,8 @@ impl std::error::Error for CodecError {}
 
 /// Decodes the bytes of `field` as its kind codes them. A scalar takes the
 /// first `width` bytes and refuses fewer. A `Bool` reads the first byte
-/// only, and no byte reads `false`. A `Bytes` field takes every byte given,
+/// only, and no byte reads `false`. An `Enum` code past 255 is
+/// [`CodecError::Overflow`]. A `Bytes` field takes every byte given,
 /// whatever its width.
 pub fn decode(field: &Field, bytes: &[u8]) -> Result<Value, CodecError> {
     Ok(match field.kind {
