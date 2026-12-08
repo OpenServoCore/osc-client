@@ -67,6 +67,25 @@ fn tel_stream_collects_ack_frames_and_last() {
     assert_eq!(got[8..], [0, 0], "the servo zeroes tel_count after LAST");
 }
 
+/// One `stream_write` of the chunks and the count arms the burst and
+/// returns its frames.
+#[test]
+fn a_burst_armed_by_stream_write_returns_its_frames() {
+    let mut c = tel_fleet();
+    let mut arm = IDENT.to_le_bytes().to_vec();
+    arm.extend(40u16.to_le_bytes());
+    let reply = c
+        .stream_write(Id::new(5), TEL_CHUNK0_ADDR, &arm, BURST_WINDOW)
+        .expect("stream write");
+    assert_eq!(reply.outcome, Outcome::Complete);
+    assert_eq!(reply.ack.expect("acked").result, Some(ResultCode::Ok));
+    assert_eq!(reply.frames.len(), 3, "40 samples = 16 + 16 + 8");
+    for (i, f) in reply.frames.iter().enumerate() {
+        assert_eq!(f.result, Some(ResultCode::Stream));
+        assert_eq!(f.payload, expect_tel_payload(IDENT, 40, i), "frame {i}");
+    }
+}
+
 /// Below 3M an arm acks and never streams: the stream-tagged exchange
 /// completes on the ack alone.
 #[test]

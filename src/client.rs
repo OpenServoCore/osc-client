@@ -450,6 +450,23 @@ impl<P: Pipe> Client<P> {
         })
     }
 
+    /// A TEL burst armed by a WRITE of `bytes` at `addr` (protocol sec
+    /// 4.4): the WRITE to `id` carries the burst, collected as
+    /// [`Self::exchange_stream`] collects it. A WRITE longer than a frame
+    /// carries is [`Invalid::TooLong`], and nothing is sent.
+    pub async fn stream_write(
+        &mut self,
+        id: Id,
+        addr: u16,
+        bytes: &[u8],
+        window: Duration,
+    ) -> Result<StreamReply, Error> {
+        let mut p = vec![0u8; bytes.len() + 4];
+        let n = build::write(&mut p, addr, bytes).map_err(invalid)?;
+        let inst = Inst::instruction(Opcode::Write, 0);
+        self.exchange_stream(id, inst, &p[..n], window).await
+    }
+
     /// Quiet bus time (the pacing primitive): wall time on hardware,
     /// sim time on the fake adapter.
     pub async fn pause(&mut self, d: Duration) {
@@ -890,6 +907,19 @@ mod tests {
             block_on(c.set_bus(BusMode::Osc, 1_000_000)),
             Err(Error::Pipe(PipeError::Stalled))
         );
+    }
+
+    #[test]
+    fn a_stream_write_past_a_frame_is_refused_unsent() {
+        let mut pipe = Scripted::new();
+        let mut c = block_on(Client::connect(&mut pipe)).unwrap();
+        let window = Duration::from_millis(100);
+        assert_eq!(
+            block_on(c.stream_write(Id::new(1), 0, &[0; 251], window)),
+            Err(Error::Invalid(Invalid::TooLong))
+        );
+        drop(c);
+        assert_eq!(pipe.sent.len(), 1, "only GET_INFO went out");
     }
 
     #[test]
