@@ -19,27 +19,29 @@ use crate::error::{Error, Invalid, LinkError};
 use crate::mgmt::Found;
 use crate::pipe::Pipe;
 
-/// The bootloader's id is the chip's 96-bit ESIG, the osc UID's first 12
-/// bytes (tinyboot-ch32 `hal::esig::uid`, servo-ch32 `hal::esig::uid`).
+/// The length of a bootloader's id in bytes. The id is the chip's 96-bit
+/// unique ID, which is also the first 12 bytes of the servo's UID.
 pub const CHIP_UID: usize = osc_servo_abi::device::CHIP_UID_LEN;
 
-/// From a Reset to the app answering: tinyboot-core's hand-off CRC over the
-/// stored image, at most the osc-dev-v006 APP region (boot memory.x), then
-/// servo-ch32 bringup's waits, at most 65 ms (runtime/init.rs:
-/// `OPA_SETTLE_MS` plus `VMOTOR_BIAS_STEPS` x `VMOTOR_BIAS_STEP_MS`).
+/// How long [`Client::boot_confirm`] waits after a reset to the apps before
+/// it looks for them, with a margin of 2. It covers the bootloader's CRC of
+/// the stored image over at most the app region of the osc-dev-v006 board
+/// (58112 bytes), then the app's start-up waits of at most 65 ms.
 pub const APP_UP: Duration =
     Duration::from_micros(MARGIN * (APP_REGION * CRC_NS_PER_BYTE + BRINGUP_NS).div_ceil(1_000));
 const APP_REGION: u64 = 58_112;
 const BRINGUP_NS: u64 = 65_000_000;
 
+/// A phase of [`Client::boot_update`], in the order they run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Phase {
     /// The roster walk and every roster servo to its bootloader
     /// ([`Client::boot_enter`]).
     Enter,
-    /// The bootloader walk.
+    /// The bootloader walk ([`Client::boot_discover`]).
     Walk,
+    /// The install on each chosen servo ([`Client::boot_install`]).
     Install,
     /// Every bootloader back to its app at once.
     Reset,
@@ -47,14 +49,20 @@ pub enum Phase {
     Confirm,
 }
 
+/// What [`Client::boot_update`] reports as it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Progress<'a> {
+    /// A phase starts.
     Phase(Phase),
-    /// After each acked write of the install on `uid`, in image bytes.
+    /// After each acknowledged write of the install on `uid`, in image
+    /// bytes.
     Bytes {
+        /// The device being installed.
         uid: &'a BootUid,
+        /// The image bytes written so far.
         written: u32,
+        /// The image size.
         total: u32,
     },
 }
@@ -72,7 +80,7 @@ pub enum Fate {
     /// The install stopped. Past the erase the device waits in its
     /// bootloader; before it, the old app runs again.
     Failed(Error),
-    /// A chosen osc id not on the roster; `uid` is empty.
+    /// A chosen osc id not on the roster. Its `uid` is empty.
     NotFound,
     /// On the roster but not in the bootloader walk: still in its app, or
     /// silent.
@@ -87,7 +95,10 @@ pub enum Fate {
 /// The roster servos a session installs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Chosen {
+    /// Every servo on the roster.
     All,
+    /// The servos with these ids. An id not on the roster is reported as
+    /// [`Fate::NotFound`].
     Ids(Vec<Id>),
 }
 
@@ -100,13 +111,15 @@ impl Chosen {
     }
 }
 
+/// One device's verdict in a [`Report`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Device {
-    /// The tinyboot id.
+    /// The bootloader's id.
     pub uid: BootUid,
-    /// The osc id on the session's roster; `None` off the roster.
+    /// The osc id on the session's roster, `None` off the roster.
     pub id: Option<Id>,
+    /// Where the session left the device.
     pub fate: Fate,
 }
 
@@ -121,13 +134,16 @@ impl Device {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Report {
+    /// The devices, in the order the session judged them.
     pub devices: Vec<Device>,
 }
 
 /// One waiting bootloader and its Info.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootDevice {
+    /// The bootloader's id.
     pub uid: BootUid,
+    /// Its Info reply.
     pub info: BootInfo,
 }
 
@@ -141,10 +157,11 @@ fn sweep_rates() -> Vec<BaudRate> {
 }
 
 impl<P: Pipe> Client<P> {
-    /// Every app on the wire and the rate it answered at: a root ENUM probe at
-    /// each catalog rate and the rescue rate, the roster walk only where one
-    /// answers.
-    /// The bus starts and ends in osc mode at its current rate.
+    /// Finds every app on the wire and the rate it answered at. It sends an
+    /// ENUM probe ([`Self::bus_present`]) at each osc rate and at the rescue
+    /// rate, and runs a [`Self::discover`] where one answers. The bus is in osc mode,
+    /// or the call is [`Invalid::BusMode`]. It ends at the rate it started
+    /// at.
     pub async fn boot_apps(&mut self) -> Result<Vec<(BaudRate, Found)>, Error> {
         osc_mode(self)?;
         let start = self.info().bps;
@@ -154,10 +171,11 @@ impl<P: Pipe> Client<P> {
         r.and(back).map(|()| out)
     }
 
-    /// The roster at the bus rate, each servo sent to its bootloader at
-    /// `rate`. A REBOOT that does not land leaves its servo in its app, which
-    /// the bootloader walk then misses. The bus must be in osc mode and stays
-    /// there.
+    /// Walks the roster at the bus rate ([`Self::discover`]), sends each
+    /// servo to its bootloader at `rate`, and returns the roster. A REBOOT
+    /// that the servo refuses or does not answer is not an error. It leaves
+    /// its servo in its app, which the bootloader walk then misses. The bus
+    /// is in osc mode, or the call is [`Invalid::BusMode`].
     pub async fn boot_enter(&mut self, rate: BaudRate) -> Result<Vec<Found>, Error> {
         osc_mode(self)?;
         let roster = self.discover().await?;
@@ -167,8 +185,8 @@ impl<P: Pipe> Client<P> {
         Ok(roster)
     }
 
-    /// The bootloader walk and each device's Info, selected by full id. The bus
-    /// must be in tinyboot mode.
+    /// Walks the bootloaders ([`Self::boot_discover`]) and reads each
+    /// device's Info, selected by its full id. The bus is in tinyboot mode.
     pub async fn boot_list(&mut self) -> Result<Vec<BootDevice>, Error> {
         let mut out = Vec::new();
         for uid in self.boot_discover().await? {
@@ -179,12 +197,12 @@ impl<P: Pipe> Client<P> {
         Ok(out)
     }
 
-    /// After a reset to the apps: wait for them to come up, walk the roster
-    /// again at the bus rate and judge each of `waiting`, the roster servos
-    /// that reached their bootloader. One absent is [`Fate::NotBack`]; one whose
-    /// tinyboot id is in `installed` has its version checked against
-    /// `version`; any other is back unchanged and left out. The bus must be in
-    /// osc mode.
+    /// Judges the servos after a reset to the apps. It waits [`APP_UP`],
+    /// walks the roster again at the bus rate, and judges each of `waiting`,
+    /// the roster servos that reached their bootloader. One that is absent
+    /// is [`Fate::NotBack`]. One whose bootloader id is in `installed` has
+    /// its version checked against `version`. Any other is back unchanged
+    /// and left out. The bus is in osc mode.
     pub async fn boot_confirm(
         &mut self,
         waiting: &[Found],
@@ -208,13 +226,14 @@ impl<P: Pipe> Client<P> {
         Ok(out)
     }
 
-    /// Install `image` on the `chosen` roster servos in one session with the
-    /// whole fleet in its bootloader at `rate`. Bootloaders off the roster
-    /// are reported and left alone. The bus starts and ends in osc mode at
-    /// its current rate.
-    /// Per-device failures land in the [`Report`]. `Err` is the adapter session
-    /// itself, after one try to return the bus to osc mode, and carries the
-    /// report up to the stop ([`UpdateError`] names the way to finish).
+    /// Installs `image` on the `chosen` roster servos in one session, with
+    /// every roster servo in its bootloader at `rate`, chosen or not.
+    /// Bootloaders off the roster are reported and left alone. The bus is in
+    /// osc mode, or the call is [`Invalid::BusMode`], and it ends at the rate
+    /// it started at. A failure on one device is in the [`Report`]. An `Err`
+    /// means the adapter session failed. The client then tries once to
+    /// return the bus to osc mode, and the error carries the report up to the
+    /// stop ([`UpdateError`] names the way to finish).
     pub async fn boot_update(
         &mut self,
         image: &Image,
@@ -413,7 +432,8 @@ fn per_device(e: &Error) -> bool {
     )
 }
 
-/// A REBOOT whose ack is lost may still have landed: the ping decides.
+/// A REBOOT whose ack is lost may still have taken effect. The bootloader
+/// walk decides ([`Fate::Missing`]).
 async fn reboot<P: Pipe>(c: &mut Client<P>, id: Id, rate: BaudRate) -> Result<(), Error> {
     match c.reboot_bootloader(id, rate).await {
         Err(e) if !per_device(&e) => Err(e),

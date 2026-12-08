@@ -12,46 +12,69 @@ use serde::de::Error as _;
 
 use osc_servo_abi::version::unpack_version;
 
+/// The descriptor format this crate reads.
 pub const FORMAT: u8 = osc_servo_abi::descriptors::FORMAT as u8;
 const _: () = assert!(osc_servo_abi::descriptors::FORMAT <= u8::MAX as u32);
 
+/// The control table of one model and firmware layout version, field by
+/// field.
 #[derive(Debug, Clone, Deserialize)]
 #[non_exhaustive]
 pub struct Descriptor {
+    /// The descriptor format, [`FORMAT`] for this crate.
     pub format: u8,
+    /// The model name.
     pub model: String,
+    /// The model number a PING or an identity read reports.
     pub model_number: u16,
+    /// The firmware major version of the layout.
     pub firmware_major: u8,
+    /// The firmware minor version of the layout.
     pub firmware_minor: u8,
+    /// The table size in bytes. Every field ends within it.
     pub table_size: u16,
+    /// The fields, in the descriptor's order.
     pub fields: Vec<Field>,
 }
 
+/// One field of the control table.
 #[derive(Debug, Clone, Deserialize)]
 #[non_exhaustive]
 pub struct Field {
+    /// The field name.
     pub name: String,
+    /// The address of the first byte.
     pub addr: u16,
+    /// The width in bytes.
     pub width: u16,
+    /// Whether a host may write it.
     pub access: Access,
+    /// How its bytes code the value.
     pub kind: Kind,
+    /// The lowest value the servo takes, when the descriptor states one.
     #[serde(default)]
     pub min: Option<i64>,
+    /// The highest value the servo takes, when the descriptor states one.
     #[serde(default)]
     pub max: Option<i64>,
+    /// The named values of an `Enum` field.
     #[serde(default)]
     pub variants: Vec<Variant>,
 }
 
+/// Whether a host may write a field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum Access {
+    /// Read-only.
     Ro,
+    /// Read and write.
     Rw,
 }
 
 impl Access {
+    /// The descriptor's spelling: `ro` or `rw`.
     pub fn as_str(self) -> &'static str {
         match self {
             Access::Ro => "ro",
@@ -60,28 +83,40 @@ impl Access {
     }
 }
 
+/// How a field's bytes code its value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum Kind {
+    /// An unsigned little-endian integer of 1, 2 or 4 bytes.
     Uint,
+    /// A signed little-endian integer of 1, 2 or 4 bytes.
     Int,
+    /// One byte, nonzero for true.
     Bool,
+    /// An unsigned code of 1, 2 or 4 bytes that `variants` names.
     Enum,
+    /// Raw bytes.
     Bytes,
 }
 
+/// One named value of an `Enum` field.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Variant {
+    /// The name.
     pub name: String,
     /// Discriminants are u8 by construction (the derive requires repr(u8)).
     pub value: u8,
 }
 
+/// Why [`Descriptor::parse`] refused a descriptor.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ParseError {
+    /// The JSON does not parse, or a field breaks a rule of
+    /// [`Descriptor::parse`]. The text names the field.
     Json(serde_json::Error),
+    /// The descriptor has this format, not [`FORMAT`].
     Format(u8),
 }
 
@@ -97,8 +132,9 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 impl Descriptor {
-    /// Refuses a format other than [`FORMAT`], a field width its kind
-    /// cannot code and a field that ends past `table_size`.
+    /// Parses a descriptor from its JSON text. Refuses a format other than
+    /// [`FORMAT`], a field width its kind cannot code and a field that ends
+    /// past `table_size`.
     pub fn parse(json: &str) -> Result<Self, ParseError> {
         let d: Descriptor = serde_json::from_str(json).map_err(ParseError::Json)?;
         if d.format != FORMAT {
@@ -126,51 +162,59 @@ impl Descriptor {
         Ok(d)
     }
 
+    /// The field named `name`.
     pub fn field(&self, name: &str) -> Option<&Field> {
         self.fields.iter().find(|f| f.name == name)
     }
 }
 
 impl Field {
-    /// Exclusive end address of this field's bytes.
+    /// The address one past the field's last byte.
     pub fn end(&self) -> u16 {
         self.addr + self.width
     }
 
+    /// The variant of `value`, when the field names one.
     pub fn variant(&self, value: u8) -> Option<&Variant> {
         self.variants.iter().find(|v| v.value == value)
     }
 }
 
-/// The known descriptor set. Each entry names one (model, major.minor)
-/// layout; minors of one model coexist so selection can pick the newest at
-/// or below what the servo reports.
+/// A set of descriptors, at most one per model and major.minor layout.
+/// Several minors of one model can be held, so that [`Self::select`] can
+/// pick the newest that the servo's version allows.
 #[derive(Debug, Default)]
 pub struct Registry {
     descriptors: Vec<Descriptor>,
 }
 
+/// The descriptor [`Registry::select`] picked for a servo, or why there is
+/// none.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub enum Selection<'a> {
+    /// The descriptor of the servo's exact major.minor.
     Exact(&'a Descriptor),
-    /// Same major, older minor: a valid subset of the servo's table.
+    /// The same major and an older minor. It is a valid subset of the
+    /// servo's table.
     OlderMinor(&'a Descriptor),
-    /// Model known but no descriptor at or below the servo's major.minor
-    /// (different major, or every known minor is newer); `newest` is the
-    /// highest version known for the model.
+    /// The model is known, but no descriptor is at or below the servo's
+    /// major.minor. The major differs, or every known minor is newer.
     Incompatible {
+        /// The highest major.minor known for the model.
         newest: (u8, u8),
     },
+    /// No descriptor of the servo's model.
     UnknownModel,
 }
 
 impl Registry {
+    /// An empty registry.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Add a descriptor, replacing one with the same model number and
+    /// Adds a descriptor, and replaces one with the same model number and
     /// major.minor.
     pub fn push(&mut self, d: Descriptor) {
         self.descriptors.retain(|e| {
@@ -180,14 +224,16 @@ impl Registry {
         self.descriptors.push(d);
     }
 
+    /// The descriptors held.
     pub fn iter(&self) -> impl Iterator<Item = &Descriptor> {
         self.descriptors.iter()
     }
 
-    /// Pick the descriptor for a servo-reported (model, packed fw): same
-    /// major, largest known minor at or below the servo's; while the major
-    /// is 0, the servo's exact minor only, since a 0.x table promises no
-    /// compatibility. Patch is irrelevant to the layout.
+    /// Picks the descriptor for the model and packed firmware version a
+    /// servo reports. It picks the same major and the largest known minor at
+    /// or below the servo's. While the major is 0, only the servo's exact minor
+    /// matches, since a 0.x table promises no compatibility. The patch
+    /// version does not change the layout.
     pub fn select(&self, model: u16, fw: u16) -> Selection<'_> {
         let (major, minor, _) = unpack_version(fw);
         let mut known = self.descriptors.iter().filter(|d| d.model_number == model);
@@ -218,30 +264,39 @@ impl Registry {
     }
 }
 
-/// A decoded register value; the variant follows the field's [`Kind`].
+/// A register value. The variant follows the field's [`Kind`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
+    /// The value of a `Uint` field.
     Uint(u64),
+    /// The value of an `Int` field.
     Int(i64),
+    /// The value of a `Bool` field.
     Bool(bool),
-    /// The raw discriminant; [`Field::variant`] names it.
+    /// The code of an `Enum` field, which [`Field::variant`] names.
     Enum(u8),
+    /// The bytes of a `Bytes` field.
     Bytes(Vec<u8>),
 }
 
+/// Why [`decode`] or [`encode`] refused a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CodecError {
+    /// The field is read-only.
     ReadOnly,
     /// The value's variant is not the field's kind.
     Kind,
-    /// Scalar width outside {1, 2, 4}.
+    /// A scalar width other than 1, 2 or 4.
     Width(u16),
-    /// Byte count does not fit the field.
+    /// The byte count does not fit the field.
     Length {
+        /// The field's width.
         want: u16,
+        /// The bytes given.
         got: usize,
     },
+    /// The value does not fit the field's width.
     Overflow,
 }
 
@@ -259,7 +314,10 @@ impl fmt::Display for CodecError {
 
 impl std::error::Error for CodecError {}
 
-/// Decode raw table bytes per the field's kind.
+/// Decodes the bytes of `field` as its kind codes them. A scalar takes the
+/// first `width` bytes and refuses fewer. A `Bool` reads the first byte
+/// only, and no byte reads `false`. A `Bytes` field takes every byte given,
+/// whatever its width.
 pub fn decode(field: &Field, bytes: &[u8]) -> Result<Value, CodecError> {
     Ok(match field.kind {
         Kind::Uint => Value::Uint(scalar_le(field, bytes)?),
@@ -280,9 +338,10 @@ pub fn decode(field: &Field, bytes: &[u8]) -> Result<Value, CodecError> {
     })
 }
 
-/// Encode a value into exactly `width` table bytes. Only the type width is
-/// checked: the servo owns range validation and its reject reply is the
-/// truth.
+/// Encodes `value` into the `width` bytes of `field`. It checks the access,
+/// the kind and that the value fits the width. It does not check `min` and
+/// `max`. The servo checks the value and refuses it with its own result
+/// code.
 pub fn encode(field: &Field, value: &Value) -> Result<Vec<u8>, CodecError> {
     if field.access == Access::Ro {
         return Err(CodecError::ReadOnly);

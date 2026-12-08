@@ -17,29 +17,40 @@ use crate::pipe::Pipe;
 
 use osc_servo_abi::table::telemetry::StatusFlags;
 
-/// `status_flags` bits, as the byte a read returns.
+/// `status_flags` bit: a persisted byte was written since boot or the last
+/// SAVE, even with the value already there.
 pub const UNSAVED: u8 = StatusFlags::UNSAVED.bits();
+/// `status_flags` bit: boot loaded no CONFIG image, so the defaults run.
 pub const CONFIG_DEFAULTS: u8 = StatusFlags::CONFIG_DEFAULTS.bits();
+/// `status_flags` bit: boot loaded no CALIB image, so the defaults run.
 pub const CALIB_DEFAULTS: u8 = StatusFlags::CALIB_DEFAULTS.bits();
+/// The `status_flags` bits a successful SAVE clears.
 pub const SAVE_CLEARS: u8 = StatusFlags::SAVE_CLEARS.bits();
 
-/// `fault_code`: the kernel's latched fault kinds, as the byte a read
+/// `fault_code`: the servo's latched fault kinds, as the byte a read
 /// returns.
 pub mod fault {
     use osc_servo_abi::table::telemetry::FaultCode;
 
+    /// No fault latched since the acknowledgement.
     pub const NONE: u8 = FaultCode::None as u8;
+    /// Overcurrent.
     pub const OVER_CURRENT: u8 = FaultCode::OverCurrent as u8;
+    /// Overtemperature.
     pub const OVER_TEMP: u8 = FaultCode::OverTemp as u8;
+    /// Stall.
     pub const STALL: u8 = FaultCode::Stall as u8;
+    /// Position error.
     pub const POSITION_ERROR: u8 = FaultCode::PositionError as u8;
+    /// Sensor fault.
     pub const SENSOR: u8 = FaultCode::Sensor as u8;
-    /// An enable refused by the kernel's belt: Ke, the current cap or the
-    /// speed ceiling unset.
+    /// A mode the servo refuses was asked for. Ke, the current cap or the
+    /// speed ceiling is unset.
     pub const CONFIG: u8 = FaultCode::Config as u8;
     /// The bus fell silent under torque for `bus_deadman_ticks`.
     pub const DEADMAN: u8 = FaultCode::Deadman as u8;
 
+    /// The name of `code`, or `None` for a code the crate does not know.
     pub fn name(code: u8) -> Option<&'static str> {
         Some(match FaultCode::from_u8(code)? {
             FaultCode::None => "none",
@@ -63,10 +74,12 @@ pub const DEFAULTS: &str = "settings not identified (defaults); the servo needs 
 /// The operator line for unsaved changes.
 pub const NOT_SAVED: &str = "changes not saved: a reboot loses them";
 
-/// The operator line for a refused mode: the belt refuses it on a constant
-/// it cannot run on. Like [`DEFAULTS`], it names no tool.
+/// The operator line for a refused mode, which the servo refuses on a
+/// constant it cannot run on. Like [`DEFAULTS`], it names no tool.
 pub const REFUSED: &str = "closed mode refused: Ke, the current cap or the speed ceiling is 0, unset; the servo needs an identification";
 
+/// The stored state and the refused modes of one servo, as
+/// [`Client::store_state`] reads them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StoreState {
@@ -74,13 +87,15 @@ pub struct StoreState {
     pub status: u8,
     /// `refused_modes`: bit `mode` set refuses that mode.
     pub refused: u8,
+    /// `fault_code`: the fault that latched last (see [`fault`]).
     pub fault_code: u8,
     /// The refused modes by the descriptor's `mode` names, lowest first.
     pub refused_modes: Vec<String>,
 }
 
 impl StoreState {
-    /// What the servo runs differs from what a reboot loads.
+    /// Whether a persisted byte was written since boot or the last SAVE, so
+    /// that a reboot can load other values.
     pub fn unsaved(&self) -> bool {
         self.status & UNSAVED != 0
     }
@@ -108,7 +123,7 @@ impl StoreState {
         }
     }
 
-    /// Whether the belt refuses `mode` (its `mode` value) now.
+    /// Whether the servo refuses `mode` (its `mode` value) now.
     pub fn refuses(&self, mode: u8) -> bool {
         mode < 8 && self.refused >> mode & 1 != 0
     }
@@ -154,6 +169,9 @@ pub fn mode_names(refused: u8, d: &Descriptor) -> Vec<String> {
 }
 
 impl<P: Pipe> Client<P> {
+    /// Reads the stored state of `id` in one span from `status_flags` to the
+    /// end of the `refused_modes` and `fault_code` fields of `d`. It checks
+    /// the layout first ([`Client::check_layout`], which can send a PING).
     pub async fn store_state(&mut self, id: Id, d: &Descriptor) -> Result<StoreState, Error> {
         self.check_layout(id).await?;
         let refused = field(d, "refused_modes")?;

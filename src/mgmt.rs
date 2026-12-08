@@ -14,6 +14,8 @@ use crate::client::{Client, Reply};
 use crate::error::Error;
 use crate::pipe::Pipe;
 
+/// A servo's 16-byte unique ID (protocol sec 8.2), least significant byte
+/// first, as ENUM returns it. It prints as hex, most significant byte first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Uid(pub [u8; UID_LEN]);
 
@@ -65,10 +67,12 @@ fn with_bit(prefix: &[u8; UID_LEN], k: u8, v: bool) -> [u8; UID_LEN] {
     p
 }
 
-/// One discovered node: the UID that answered and the id it answered from.
+/// One servo a discovery found: its UID and the id it answered from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Found {
+    /// The servo's UID.
     pub uid: Uid,
+    /// The id the servo answered from.
     pub id: Id,
 }
 
@@ -134,27 +138,32 @@ async fn probe_settled<P: Pipe>(
     Ok(verdict)
 }
 
-/// Per-servo trim trace from a CAL run: `trims[k]` is the applied total
-/// after train k+1.
+/// One servo's clock trim over a [`Client::cal_verify`] run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CalTrace {
+    /// The servo.
     pub id: Id,
+    /// The trim total the servo applied, in trim steps. `trims[k]` is the
+    /// total after train k + 1.
     pub trims: Vec<i8>,
 }
 
 impl CalTrace {
-    /// Converged = the last two trains agreed (protocol sec 8.3: a train
-    /// that moves nothing has nothing left to move).
+    /// Whether the trim converged, which is when the totals after the last
+    /// two trains agree (protocol sec 8.3).
     pub fn converged(&self) -> bool {
         matches!(self.trims.as_slice(), [.., a, b] if a == b)
     }
 }
 
 impl<P: Pipe> Client<P> {
-    /// The protocol sec 8.2 prefix walk: O(bits x N) probes plus two confirm
-    /// probes per servo. A full-depth collision verdict is retried (slot draws
-    /// re-roll per probe); a leaf that never resolves is skipped rather than
-    /// failing the walk.
+    /// Finds every servo on the bus by its UID with the ENUM prefix walk of
+    /// protocol sec 8.2, sorted by UID. A walk costs O(bits x N) probes, plus
+    /// two probes per servo to confirm it. The client walks until two walks
+    /// in a row agree, at most 5 times, and returns the last walk. A walk can
+    /// miss a servo but never adds one, so a short list is possible, and a
+    /// caller that expects more servos runs it again. It forgets every
+    /// version the client noted ([`Self::forget_versions`]).
     pub async fn discover(&mut self) -> Result<Vec<Found>, Error> {
         // Roster-stability contract: two consecutive walks must agree. A walk
         // can only UNDERCOUNT (a parked fleet reads as silence; phantoms die at
@@ -177,9 +186,9 @@ impl<P: Pipe> Client<P> {
         Ok(prev)
     }
 
-    /// Whether anything answers a root ENUM probe at the current rate - a
-    /// collision counts: garble still means servos are present. Silence is
-    /// re-probed settled (the walk's hardening) before trusting it.
+    /// Whether anything answers an ENUM probe with an empty prefix at the
+    /// current rate. Garble counts as an answer, because it means servos are
+    /// present. Silence is probed twice more before it counts.
     pub async fn bus_present(&mut self) -> Result<bool, Error> {
         Ok(!matches!(
             probe_settled(self, 0, &[0u8; UID_LEN]).await?,
@@ -187,9 +196,11 @@ impl<P: Pipe> Client<P> {
         ))
     }
 
-    /// Find the bus rate by ENUM probe: the 1M protocol default first, then the
-    /// remaining rates ascending. Leaves the bus controller at the found rate (at
-    /// the last probed rate when nothing answered).
+    /// Finds the bus rate with [`Self::bus_present`]. It tries 1000000
+    /// bit/s, the protocol's default, first, then the other rates from the
+    /// lowest up.
+    /// The adapter stays at the rate found, or at the last rate tried when
+    /// nothing answered.
     pub async fn find_bus_baud(&mut self) -> Result<Option<BaudRate>, Error> {
         const ORDER: [BaudRate; 4] = [
             BaudRate::B1000000,
@@ -206,7 +217,9 @@ impl<P: Pipe> Client<P> {
         Ok(None)
     }
 
-    /// Broadcast ASSIGN: the sole UID matcher takes `new_id` and acks from it.
+    /// Broadcasts ASSIGN (protocol sec 8.2). The servo with `uid` takes
+    /// `new_id` and answers from it. The new id lasts until the servo
+    /// reboots, unless a SAVE stores it.
     pub async fn assign(&mut self, uid: &Uid, new_id: Id) -> Result<(), Error> {
         let mut p = [0u8; 2 + UID_LEN + 1];
         let n = build::mgmt_assign(&mut p, &uid.0, new_id).expect("assign payload fits");
@@ -215,9 +228,10 @@ impl<P: Pipe> Client<P> {
         expect_ok_from(&reply, new_id)
     }
 
-    /// Broadcast CAL trains (>= 2 per protocol sec 8.3 boot guidance: the
-    /// second train finishes weak-step chips), blind: no readback. See
-    /// [`Self::cal_verify`] for the per-servo convergence trace.
+    /// Broadcasts `trains` CAL trains (protocol sec 8.3) of `gaps + 1` bare
+    /// breaks `gap_us` apart, and reads nothing back. A new servo needs at
+    /// least two trains to converge. [`Self::cal_verify`] reads each servo's
+    /// trim after every train.
     pub async fn cal(&mut self, trains: u8, gap_us: u16, gaps: u8) -> Result<(), Error> {
         let inst = Inst::instruction(Opcode::Mgmt, 0);
         for _ in 0..trains {
@@ -228,36 +242,49 @@ impl<P: Pipe> Client<P> {
         Ok(())
     }
 
-    /// MGMT SAVE: the servo gates it itself (torque on answers `access`), so
-    /// there is no client-side pre-check by design.
+    /// Stores the servo's table (MGMT SAVE, protocol sec 8.4). With torque
+    /// on the servo refuses it as [`Error::Servo`]`(Access)`. The client
+    /// checks nothing first.
     pub async fn save(&mut self, id: Id) -> Result<(), Error> {
         mgmt_op(self, id, build::mgmt_save).await
     }
 
-    /// MGMT REBOOT back into the app (protocol sec 8.5).
+    /// Restarts the servo into its app (MGMT REBOOT, protocol sec 8.5). It
+    /// comes back with its stored settings, so changes not stored by SAVE
+    /// are lost.
     pub async fn reboot(&mut self, id: Id) -> Result<(), Error> {
         reboot_into(self, id, Reboot::App).await
     }
 
-    /// MGMT REBOOT into the bootloader, which then runs at `baud` (protocol
-    /// sec 8.6).
+    /// Restarts the servo into its bootloader, which then runs at `baud`
+    /// (MGMT REBOOT, protocol sec 8.6).
     pub async fn reboot_bootloader(&mut self, id: Id, baud: BaudRate) -> Result<(), Error> {
         reboot_into(self, id, Reboot::Bootloader(baud)).await
     }
 
+    /// Returns the servo to its defaults (MGMT FACTORY, protocol sec 8.5).
+    /// It erases everything SAVE stored and reboots, so the servo comes back
+    /// on its default id and rate. With torque on the servo refuses it as
+    /// [`Error::Servo`]`(Access)`.
     pub async fn factory(&mut self, id: Id) -> Result<(), Error> {
         mgmt_op(self, id, build::mgmt_factory).await
     }
 
-    /// Rescue the bus, then report who answers at the rescue rate.
+    /// Sends the rescue pulse ([`Self::rescue`]), then PINGs each of `ids` at
+    /// the rescue rate and reports whether it answered.
     pub async fn rescue_sweep(&mut self, ids: &[Id]) -> Result<Vec<(Id, bool)>, Error> {
         self.rescue().await?;
         ping_sweep(self, ids).await
     }
 
-    /// Fleet baud migration, servo-first: every target acks
-    /// the register write at the old rate and applies it deferred, then the
-    /// bus controller follows, then the ping sweep reports the reunion.
+    /// Moves the servos `ids` and the bus to `rate`, servos first. It checks
+    /// every servo's layout first ([`Self::check_layout`], which can send a
+    /// PING). Each servo answers the write of `baud_rate_idx` at the old rate
+    /// and moves after its reply. The adapter then moves, and a PING to each
+    /// servo at the new rate reports whether it answered. A write that times
+    /// out is not an error. The servo may have moved with its reply lost,
+    /// and the PING decides. The servos keep the rate until they reboot,
+    /// unless a SAVE stores it.
     pub async fn set_baud(&mut self, ids: &[Id], rate: BaudRate) -> Result<Vec<(Id, bool)>, Error> {
         // The rate register is a protocol block's: every target must be of
         // this host's layout before any is written.
@@ -289,8 +316,10 @@ impl<P: Pipe> Client<P> {
         ping_sweep(self, ids).await
     }
 
-    /// CAL with convergence readback: one broadcast train at a time, each
-    /// listed servo's `trim_steps` sampled after every train.
+    /// Broadcasts `trains` CAL trains one at a time, as [`Self::cal`] does,
+    /// and reads `trim_steps` from each of `ids` after every train. It checks
+    /// every servo's layout first ([`Self::check_layout`], which can send a
+    /// PING).
     pub async fn cal_verify(
         &mut self,
         ids: &[Id],

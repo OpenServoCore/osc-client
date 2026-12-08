@@ -26,17 +26,25 @@ const HEALTH_LEN: u16 =
 const COUNTERS_LEN: u16 =
     tel::FRAMING_DROP_COUNT.addr() + tel::FRAMING_DROP_COUNT.width() - tel::CRC_FAIL_COUNT.addr();
 
-/// CONFIG-COMMON identity front (RO).
+/// The identity block of the common registers. It is read-only, and every
+/// firmware version keeps it at the same address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Identity {
+    /// The model number.
     pub model: u16,
+    /// The packed firmware version (`osc_servo_abi::version::unpack_version`
+    /// splits it).
     pub fw: u16,
+    /// The revision of the board the firmware was built for.
     pub hw: u8,
+    /// What the firmware image offers
+    /// (`osc_servo_abi::table::identity::CapabilityFlags`).
     pub capabilities: u32,
 }
 
-/// TELEMETRY-COMMON front: alarm, unsaved, applied trim, transport counters.
+/// The front of the common telemetry block: the alarm register, the unsaved
+/// flag, the applied clock trim and the transport counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Health {
@@ -45,12 +53,18 @@ pub struct Health {
     /// A persisted byte (CONFIG, CALIB, PROFILE, the position table)
     /// changed since boot or the last SAVE (protocol sec 8.4).
     pub unsaved: bool,
+    /// The clock trim the servo has applied (protocol sec 8.3), in trim
+    /// steps from its factory setting.
     pub trim_steps: i8,
+    /// Frames the servo dropped for a bad CRC.
     pub crc_fail_count: u32,
+    /// Frames the servo dropped for bad framing.
     pub framing_drop_count: u32,
 }
 
 impl<P: Pipe> Client<P> {
+    /// Reads the identity block of `id` and notes its firmware version for
+    /// [`Client::check_layout`]. It works on a servo of any layout.
     pub async fn identity(&mut self, id: Id) -> Result<Identity, Error> {
         let b = self
             .read(id, ident::MODEL_NUMBER.addr(), IDENTITY_LEN)
@@ -68,6 +82,8 @@ impl<P: Pipe> Client<P> {
         })
     }
 
+    /// Reads the front of the common telemetry block of `id`, after
+    /// [`Client::check_layout`], which can send a PING.
     pub async fn health(&mut self, id: Id) -> Result<Health, Error> {
         self.check_layout(id).await?;
         let b = self.read(id, tel::FAULT_FLAGS.addr(), HEALTH_LEN).await?;
@@ -83,8 +99,10 @@ impl<P: Pipe> Client<P> {
         })
     }
 
-    /// Zero both transport counters - contiguous by the table layout, so a
-    /// single 8-byte write clears them atomically.
+    /// Writes 0 to both transport counters of `id` in one WRITE, after
+    /// [`Client::check_layout`], which can send a PING. The firmware adds to
+    /// a counter without a lock, so a clear that meets an update can lose
+    /// either one.
     pub async fn clear_counters(&mut self, id: Id) -> Result<(), Error> {
         self.check_layout(id).await?;
         self.write(
@@ -95,10 +113,13 @@ impl<P: Pipe> Client<P> {
         .await
     }
 
-    /// Make `us` the bus's RESPONSE_DEADLINE: the engine mirror, then each of
-    /// `ids`, written only where it differs, since any config write marks the
-    /// servo dirty. Returns the servos rewritten, with the
-    /// value each held.
+    /// Makes `us` the response deadline of the adapter and of each of `ids`.
+    /// It checks every servo's layout first ([`Client::check_layout`], which
+    /// can send a PING), then sets the adapter, then writes each servo only
+    /// where its value differs, since any config write sets the servo's
+    /// unsaved flag. Returns the servos it rewrote, each with the value it
+    /// held. The servos keep the value until they reboot, unless a SAVE
+    /// stores it.
     pub async fn sync_response_deadline(
         &mut self,
         ids: &[Id],
