@@ -721,20 +721,18 @@ impl<P: Pipe> Client<P> {
     /// Reads `count` bytes at `addr` from each servo of `ids` in one group
     /// read (GREAD, protocol sec 5). The servos answer in list order.
     pub async fn gread(&mut self, ids: &[Id], addr: u16, count: u16) -> Result<Chain, Error> {
-        let mut p = vec![0u8; ids.len() + 8];
-        let n = build::gread_uniform(&mut p, addr, count, ids).map_err(invalid)?;
+        let p = gread_payload(ids, addr, count)?;
         let inst = Inst::instruction(Opcode::Gread, 0);
-        let reply = self.exchange(Id::BROADCAST, inst, &p[..n]).await?;
+        let reply = self.exchange(Id::BROADCAST, inst, &p).await?;
         Ok(chain_digest(reply))
     }
 
     /// Reads the profile slot `slot` from each servo of `ids` in one group
     /// read (protocol sec 4.2).
     pub async fn gread_profile(&mut self, ids: &[Id], slot: u8) -> Result<Chain, Error> {
-        let mut p = vec![0u8; ids.len() + 4];
-        let n = build::gread_profile_uniform(&mut p, slot, ids).map_err(invalid)?;
+        let p = gread_profile_payload(ids, slot)?;
         let inst = Inst::instruction(Opcode::Gread, Inst::FLAG_PROFILE);
-        let reply = self.exchange(Id::BROADCAST, inst, &p[..n]).await?;
+        let reply = self.exchange(Id::BROADCAST, inst, &p).await?;
         Ok(chain_digest(reply))
     }
 
@@ -770,15 +768,9 @@ impl<P: Pipe> Client<P> {
         pairs: &[(Id, &[u8])],
         flags: u8,
     ) -> Result<(), Error> {
-        let count = u8::try_from(count).map_err(|_| Invalid::OutOfRange)?;
-        let mut p = vec![0u8; 4 + pairs.len() * (1 + count as usize)];
-        let mut b = build::GwriteUniformBuilder::new(&mut p, addr, count).map_err(invalid)?;
-        for (id, data) in pairs {
-            b.push(*id, data).map_err(invalid)?;
-        }
-        let n = b.finish().map_err(invalid)?;
+        let p = gwrite_payload(addr, count, pairs)?;
         let inst = Inst::instruction(Opcode::Gwrite, flags);
-        self.exchange(Id::BROADCAST, inst, &p[..n]).await?;
+        self.exchange(Id::BROADCAST, inst, &p).await?;
         Ok(())
     }
 
@@ -957,14 +949,53 @@ fn desync(expected: &str, tag: Tag, got: &Record) -> Error {
     )))
 }
 
+/// The payload of a uniform GWRITE of `count` bytes at `addr` to each of
+/// `pairs`.
+pub(crate) fn gwrite_payload(
+    addr: u16,
+    count: u16,
+    pairs: &[(Id, &[u8])],
+) -> Result<Vec<u8>, Invalid> {
+    let count = u8::try_from(count).map_err(|_| Invalid::OutOfRange)?;
+    let mut p = vec![0u8; 4 + pairs.len() * (1 + count as usize)];
+    let mut b = build::GwriteUniformBuilder::new(&mut p, addr, count).map_err(refusal)?;
+    for (id, data) in pairs {
+        b.push(*id, data).map_err(refusal)?;
+    }
+    let n = b.finish().map_err(refusal)?;
+    p.truncate(n);
+    Ok(p)
+}
+
+/// The payload of a uniform GREAD of `count` bytes at `addr` from each of
+/// `ids`.
+pub(crate) fn gread_payload(ids: &[Id], addr: u16, count: u16) -> Result<Vec<u8>, Invalid> {
+    let mut p = vec![0u8; ids.len() + 8];
+    let n = build::gread_uniform(&mut p, addr, count, ids).map_err(refusal)?;
+    p.truncate(n);
+    Ok(p)
+}
+
+/// The payload of a uniform GREAD+PROFILE of slot `slot` from each of `ids`.
+pub(crate) fn gread_profile_payload(ids: &[Id], slot: u8) -> Result<Vec<u8>, Invalid> {
+    let mut p = vec![0u8; ids.len() + 4];
+    let n = build::gread_profile_uniform(&mut p, slot, ids).map_err(refusal)?;
+    p.truncate(n);
+    Ok(p)
+}
+
 /// What the client calls a builder's refusal of the caller's input.
-fn invalid(e: build::Error) -> Error {
-    Error::Invalid(match e {
+fn refusal(e: build::Error) -> Invalid {
+    match e {
         build::Error::NoRoom => Invalid::TooLong,
         build::Error::WrongLen => Invalid::Mismatch,
         build::Error::Empty => Invalid::Empty,
         _ => Invalid::OutOfRange,
-    })
+    }
+}
+
+fn invalid(e: build::Error) -> Error {
+    Error::Invalid(refusal(e))
 }
 
 #[cfg(test)]

@@ -236,3 +236,7 @@ impl From<Invalid> for Error {
 }
 
 impl std::error::Error for Error {}
+
+impl std::error::Error for LinkError {}
+
+impl std::error::Error for Invalid {}

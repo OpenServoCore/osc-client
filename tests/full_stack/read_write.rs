@@ -247,7 +247,8 @@ fn cycle_step_commits_the_writes_the_chain_echoes() {
             addr: GOAL_VELOCITY,
             count: 4,
         },
-    );
+    )
+    .expect("cycle");
     let a = 0x0000_00AAu32.to_le_bytes();
     let b = 0x0000_00BBu32.to_le_bytes();
     let chain = c.step(&cycle, &[&a, &b]).expect("step");
@@ -270,7 +271,8 @@ fn cycle_step_rejects_a_malformed_payload_batch() {
             addr: GOAL_VELOCITY,
             count: 4,
         },
-    );
+    )
+    .expect("cycle");
     assert_eq!(
         c.step(&cycle, &[]),
         Err(Error::Invalid(Invalid::Mismatch)),
@@ -306,7 +308,8 @@ fn cycle_profile_telemetry_streams_the_slot() {
             ids: ids.clone(),
         }],
         Telemetry::Profile { ids, slot: 0 },
-    );
+    )
+    .expect("cycle");
     let goal = 0x0000_0C0Cu32.to_le_bytes();
     let chain = c.step(&cycle, &[&goal]).expect("step");
     assert_eq!(chain.timeout_slot, None);
