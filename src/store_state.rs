@@ -1,11 +1,11 @@
 //! Stored state and refused modes, the host half of the servo's
-//! `status_flags` store bits and its `refused_modes`:
-//! which persisted images boot did not load, whether the table in RAM
-//! changed since SAVE, and which modes the kernel's belt refuses on the
-//! constants it holds. The store bits are information and refuse nothing;
-//! only the belt refuses a mode, and it latches `fault::CONFIG` when one is
-//! asked for. Bits and codes are the table's (`StatusFlags`, `ModeSet`,
-//! `FaultCode`); the texts are what an operator sees.
+//! `status_flags` store bits and its `refused_modes`: which persisted images
+//! boot did not load, whether the table in RAM changed since SAVE, and which
+//! modes the servo refuses on the constants it holds. The store bits are
+//! information and refuse nothing. Only the mode check refuses a mode, and
+//! it latches `fault::CONFIG` when a refused mode is asked for. Bits and
+//! codes are the table's (`StatusFlags`, `ModeSet`, `FaultCode`). The texts
+//! are what an operator sees.
 
 use osc_protocol::wire::Id;
 use osc_servo_abi::table;
@@ -257,7 +257,7 @@ mod tests {
         assert_eq!(SAVE_CLEARS, 0b111);
     }
 
-    /// The belt's refusals sit at the modes' bits of `refused_modes`.
+    /// The servo's refusals are at the modes' bits of `refused_modes`.
     #[cfg(feature = "fake-adapter")]
     #[test]
     fn the_belts_bits_are_the_modes() {

@@ -1,7 +1,8 @@
-//! The fake adapter: the production ProtocolServer + BusController over the DES
-//! sim with production servo stacks, behind the [`Pipe`] trait. Full-stack
-//! CI with no hardware; time is sim time, so every engine window resolves
-//! instantly and deterministically.
+//! The fake adapter: the adapter's own protocol server and bus controller,
+//! run with the servos' own firmware stacks in a discrete-event simulator,
+//! behind the [`Pipe`] trait. It runs the whole stack with no hardware. Time
+//! is simulator time, so every reply window ends at once and the same way
+//! on every run.
 
 use osc_adapter_protocol::kind;
 use osc_integration::sim::{RamStore, Sim, WireFrame};
@@ -20,34 +21,47 @@ pub use osc_integration::plant::duty_counts;
 pub use osc_integration::sim::{TelSample, tel_sample};
 pub use osc_servo_abi::table::telemetry::{TelemetryTick, TickFlags};
 
-/// The dev board's own facts, one real SG90's calibration dumped off it and
-/// a bench MG90's identified motor: what a simulated servo needs to read
-/// back like a servo that left the bench calibrated and identified,
-/// instead of "not calibrated".
+/// The values that make a simulated servo read back like a servo that was
+/// calibrated and identified, and not like one that never was: the
+/// osc-dev-v006 board's own data, the calibration of an SG90 and the
+/// identified motor of an MG90.
 pub mod seed {
     use osc_integration::sim::{CalibSense, CalibSenseExt, DEV_V006_SENSE, DEV_V006_SENSE_EXT};
 
-    /// Board data, stamped by install at every bringup (the osc-dev-v006
-    /// app's `Calibration`) - RO in the table, so FACTORY never moves it.
+    /// The board's sense data. The firmware writes it at every start-up,
+    /// and it is read-only in the table, so FACTORY never changes it.
     pub const SENSE: CalibSense = DEV_V006_SENSE;
+    /// The rest of the board's sense data, written as [`SENSE`] is.
     pub const SENSE_EXT: CalibSenseExt = DEV_V006_SENSE_EXT;
 
-    // Table state a bench calibration wrote and SAVEd: the CALIB region and
-    // the CONFIG travel limits. FACTORY wipes every one of them.
+    // Table state a calibration writes and SAVEs: the CALIB region and the
+    // CONFIG travel limits. FACTORY wipes every one of them.
+    /// CALIB `raw_min`.
     pub const RAW_MIN: u16 = 5;
+    /// CALIB `raw_max`.
     pub const RAW_MAX: u16 = 4095;
+    /// CALIB `angle_min_cdeg`.
     pub const ANGLE_MIN_CDEG: i16 = 0;
+    /// CALIB `angle_max_cdeg`.
     pub const ANGLE_MAX_CDEG: i16 = 20200;
+    /// CALIB `gear_ratio_centi`.
     pub const GEAR_RATIO_CENTI: u16 = 25464;
-    /// The calibrated servo is an SG90: a plastic train.
+    /// CALIB `gear_class`: the calibrated servo is an SG90, with a plastic
+    /// train.
     pub const GEAR_CLASS: u8 = 1;
+    /// CONFIG `pos_min_phys_counts`.
     pub const POS_MIN_PHYS_COUNTS: i32 = 5;
+    /// CONFIG `pos_max_phys_counts`.
     pub const POS_MAX_PHYS_COUNTS: i32 = 4095;
+    /// CONFIG `pos_min_soft_counts`.
     pub const POS_MIN_SOFT_COUNTS: i32 = 228;
+    /// CONFIG `pos_max_soft_counts`.
     pub const POS_MAX_SOFT_COUNTS: i32 = 3872;
+    /// CONFIG `drive_polarity`.
     pub const DRIVE_POLARITY: bool = true;
-    // The cap and the ceiling a calibration writes: while either reads 0
-    // every closed mode is refused.
+    /// CONFIG `current_limit_counts`, 500 mA through the board's shunt. While
+    /// it or [`SPEED_CEILING_CPS`] reads 0, the servo refuses every closed
+    /// mode.
     pub const CURRENT_LIMIT_COUNTS: u16 = osc_servo_abi::units::current_counts(
         500,
         &osc_servo_abi::units::ShuntChain {
@@ -56,21 +70,33 @@ pub mod seed {
             vdd_mv: SENSE.vdd_mv,
         },
     );
+    /// CONFIG `speed_ceiling_cps`.
     pub const SPEED_CEILING_CPS: u16 = 1500;
-    // The identified motor (an `osc-ident` fit on a 2S rail): nonzero Ke is
-    // what lets the closed loops open.
+    // The identified motor, fitted on a 2S rail. A nonzero Ke is what lets
+    // the servo run its closed modes.
+    /// CALIB `r_q12`.
     pub const R_Q12: u16 = 7270;
+    /// CALIB `recip_ke_q610`.
     pub const RECIP_KE_Q610: u16 = 6957;
+    /// CALIB `b_i_q313`.
     pub const B_I_Q313: u16 = 2427;
+    /// CALIB `fric_fc_counts`.
     pub const FRIC_FC_COUNTS: u16 = 53;
+    /// CALIB `fric_fv_q016`.
     pub const FRIC_FV_Q016: u16 = 356;
+    /// CALIB `ke_vpc_q412`.
     pub const KE_VPC_Q412: u16 = 603;
-    // The winding estimate's rise for the bench MG90 on this board, and
-    // the 10K/10K/3950 NTC divider's curve.
+    // The winding estimate's rise for an MG90 on this board, and the curve
+    // of the 10K/10K/3950 NTC divider.
+    /// CALIB `th_rise_q016`.
     pub const TH_RISE_Q016: u16 = 1044;
+    /// CALIB `ntc_raw_ref`.
     pub const NTC_RAW_REF: u16 = 2048;
+    /// CALIB `ntc_t_ref_cc`.
     pub const NTC_T_REF_CC: i16 = 2500;
+    /// CALIB `ntc_k1_q88`.
     pub const NTC_K1_Q88: i16 = 563;
+    /// CALIB `ntc_k2_q24`.
     pub const NTC_K2_Q24: u16 = 5779;
     /// The NTC divider at 28 C (beta curve), where a trackless servo rests.
     pub const NTC_RAW_ROOM: u16 = 1913;
@@ -156,9 +182,10 @@ pub fn heat_tau_s(thermal_tau_s: u16) -> f64 {
     (1u32 << tau_shift(thermal_tau_s)) as f64 * SLOW_PERIOD_MS as f64 / 1000.0
 }
 
-/// A simulated servo's UID from its id, splitmix64 over it: the same roster
-/// always discovers the same UIDs, and they carry a real part's entropy
-/// rather than a run of zeros.
+/// A UID made from `id` with splitmix64, for a caller to give a fake servo
+/// through `sim_mut().seed_servo_uid`. The same id always gives the same
+/// UID, and its bits vary as a real part's do. [`FakePipe::new`] does not
+/// use it.
 pub fn uid_of(id: u8) -> [u8; UID_LEN] {
     let mut s = 0x05C0_DE00_0000_0000 | id as u64;
     let mut out = [0u8; UID_LEN];
@@ -172,6 +199,7 @@ pub fn uid_of(id: u8) -> [u8; UID_LEN] {
     out
 }
 
+/// A [`Pipe`] to a fake adapter with a fleet of simulated servos.
 pub struct FakePipe {
     sim: Sim,
     frames: Vec<WireFrame>,
@@ -185,6 +213,11 @@ pub struct FakePipe {
 }
 
 impl FakePipe {
+    /// A fake adapter at `rate` with one simulated servo on each id of
+    /// `servo_ids`. Each servo's UID is `[id; 16]` until a caller seeds
+    /// another through [`Self::sim_mut`] (see [`uid_of`]). Each servo gets
+    /// a store for SAVE that is leaked, so every call keeps that memory
+    /// until the program ends.
     pub fn new(rate: BaudRate, servo_ids: &[u8]) -> Self {
         let mut sim = Sim::new(rate);
         sim.attach_bus_controller();
@@ -213,7 +246,7 @@ impl FakePipe {
 
     /// The next `n` unicast exchanges, this send's first, are lost on the
     /// wire: each goes out addressed to an id the roster this pipe was made
-    /// with does not hold, so no servo acts on it and the engine times out,
+    /// with does not hold, so no servo acts on it and the adapter times out,
     /// as it does on a frame a servo dropped (protocol sec 4.3).
     pub fn lose_next(&mut self, n: u32) {
         self.lose = n;
@@ -228,26 +261,26 @@ impl FakePipe {
         self.cut = Some(at);
     }
 
-    /// Reach into the rig (seed UIDs, peek tables, read diag counters).
+    /// The simulator, to seed UIDs, look at tables and read its counters.
     pub fn sim_mut(&mut self) -> &mut Sim {
         &mut self.sim
     }
 
     /// Servo `i` carries the dev board's sense chain as board data
-    /// ([`seed`]): install re-stamps it at every bringup, so FACTORY leaves
-    /// it standing. Alone, the servo is factory-fresh (both images on their
+    /// ([`seed`]). The firmware writes it again at every start-up, so
+    /// FACTORY leaves it in place. Alone, the servo is factory-fresh (both images on their
     /// defaults, never saved, never identified).
     pub fn seed_board(&mut self, i: usize) {
         self.sim.set_servo_sense(i, seed::SENSE, seed::SENSE_EXT);
         self.publish_therm();
     }
 
-    /// Servo `i` comes up like one off the calibration bench ([`seed`]): the
-    /// dumped CALIB, the travel limits and the identified motor are
-    /// written and SAVEd, then the board data goes in. So the app
-    /// reads real units from the first scan with both images loaded, a
-    /// reboot keeps them, and FACTORY wipes them back to board defaults -
-    /// exactly what the hardware does (protocol sec 8.4/8.5).
+    /// Servo `i` comes up calibrated and identified ([`seed`]): the CALIB
+    /// values, the travel limits and the identified motor are written and
+    /// SAVEd, then the board data goes in. The app then reads real units
+    /// from the first scan with both images loaded, a reboot keeps them,
+    /// and FACTORY wipes them back to board defaults, as on hardware
+    /// (protocol secs 8.4 and 8.5).
     pub fn seed_calibrated(&mut self, i: usize) {
         self.seed_calibrated_with(i, Therm::On);
     }
@@ -316,8 +349,8 @@ impl FakePipe {
         self.sim.adapter_reopen();
     }
 
-    /// Drain the wire frames recorded across every `send`'s sim run -
-    /// deterministic timing probes for injection tests.
+    /// Takes the wire frames recorded since the last call, with their
+    /// simulator timing, which is the same on every run.
     pub fn take_frames(&mut self) -> Vec<WireFrame> {
         std::mem::take(&mut self.frames)
     }

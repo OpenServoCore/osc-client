@@ -1,8 +1,8 @@
-//! MGMT choreographies: client policy over engine evidence (the walk and
-//! its verdicts are here - the engine only ships
-//! WireEvidence). Register-touching halves (set_baud, cal_verify) name only
-//! the common block; SAVE has no client-side guard by design (the
-//! servo self-gates and answers `access`).
+//! The MGMT sequences of protocol sec 8. The bus controller reports what it
+//! saw on the wire, and the ENUM walk and its verdicts are here. The calls
+//! that touch registers (set_baud, cal_verify) name only the common block.
+//! SAVE has no client-side check. The servo checks itself and answers
+//! `access`.
 
 use osc_protocol::build;
 use osc_protocol::frame::{EnumReq, RebootReq as Reboot};
@@ -45,14 +45,14 @@ fn matches_prefix(uid: &[u8; UID_LEN], prefix: &[u8; UID_LEN], len: u8) -> bool 
     (0..len).all(|k| bit(uid, k) == bit(prefix, k))
 }
 
-/// The pause after a probe that drew superimposed replies. The wire-AND
-/// junk dies at the next probe's break (protocol sec 3.4), so this is
-/// margin, not correctness: a servo without the break stamp parks on the
-/// junk until its starve horizon, which the engine's one-horizon pace races
-/// (fleet-measured: probes fired straight through it get framing-dropped).
-/// The horizon at the slowest rate is 64 byte-times at 0.5M = 1.28 ms; the
-/// extra margin is fleet-measured (2 ms still lost occasional subtrees
-/// mid-walk).
+/// The pause after a probe that drew replies on top of each other. The
+/// wire-AND junk ends at the next probe's break (protocol sec 3.4), so this
+/// is margin, not correctness. A servo without the break stamp waits on the
+/// junk until its starve horizon, and the bus controller's pace of one
+/// horizon races it. Probes sent straight through it are dropped as
+/// framing faults. The horizon at the slowest rate is 64 byte-times at
+/// 0.5M = 1.28 ms. At 2 ms a walk still lost a subtree now and then, hence
+/// 5 ms.
 const PROBE_SETTLE: std::time::Duration = std::time::Duration::from_millis(5);
 
 async fn settle<P: Pipe>(c: &mut Client<P>) {
@@ -165,13 +165,12 @@ impl<P: Pipe> Client<P> {
     /// caller that expects more servos runs it again. It forgets every
     /// version the client noted ([`Self::forget_versions`]).
     pub async fn discover(&mut self) -> Result<Vec<Found>, Error> {
-        // Roster-stability contract: two consecutive walks must agree. A walk
-        // can only UNDERCOUNT (a parked fleet reads as silence; phantoms die at
-        // the confirm probes), and the mute occasionally swallows subtrees
-        // mid-walk (fleet-measured ~1 walk in 6) - agreement across walks is
-        // what makes the roster trustworthy. The cap bounds a hostile bus; the
-        // last walk returns regardless, and a caller who suspects more nodes
-        // re-runs.
+        // Two walks in a row must agree. A walk can only undercount (a
+        // waiting fleet reads as silence, and a false servo fails the confirm
+        // probes), and the mute can swallow a subtree mid-walk, about one walk
+        // in 6. Agreement across walks makes the roster trustworthy. The cap
+        // bounds a hostile bus. The last walk returns regardless, and a caller
+        // who suspects more servos runs it again.
         const WALKS_CAP: usize = 5;
         self.forget_versions();
         let mut prev = walk(self).await?;
@@ -301,9 +300,9 @@ impl<P: Pipe> Client<P> {
                 .await
             {
                 Ok(()) => {}
-                // Indeterminate: the servo may have applied with the ack lost
-                // (silicon-observed), and a retry at the old rate can only
-                // garble an applied switch - the reunion sweep is the verdict.
+                // The outcome is not known. The servo can apply the rate with
+                // its ack lost, and a retry at the old rate can only garble an
+                // applied switch. The PING sweep decides.
                 Err(Error::Timeout { .. }) => {}
                 Err(e) => return Err(e),
             }

@@ -1,7 +1,7 @@
 //! The firmware update session: every roster servo waits in its bootloader
 //! for the whole session (adapter-protocol sec 6), and one broadcast reset ends it, so
 //! no servo that left its app hears a tinyboot byte after it.
-//! [`Client::boot_update`] composes the steps a bench can also run one at a
+//! [`Client::boot_update`] composes the steps a caller can also run one at a
 //! time: [`Client::boot_enter`], [`Client::boot_list`],
 //! [`Client::boot_install`], [`Client::boot_reset_all`],
 //! [`Client::boot_confirm`].

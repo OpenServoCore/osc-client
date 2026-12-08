@@ -671,7 +671,7 @@ fn crc_from(data: &[u8]) -> Result<u16, Error> {
 // Reply windows: the reply's wire time at the bus rate plus MARGIN times
 // the device's worst case from the request's last byte to the reply's
 // first. The device model is the osc-dev-v006 boot build: 48 MHz HCLK,
-// code fetched per the V006 fetch model (docs/v006-performance.md sec 1).
+// with the code fetch cost of the V006 flash.
 // Every received frame has its CRC checked, every reply has one computed
 // before its first byte leaves.
 
@@ -697,10 +697,9 @@ const META_NS: u64 = ERASE_NS + PROGRAM_NS;
 const PAGE: u64 = 256;
 /// tinyboot-core `MAX_UID_LEN`: bounds a Select reply.
 const MAX_UID: u64 = 16;
-/// Select slots run 0..=15 units of `wait_bytes` (tinyboot-ch32
-/// hal/usart/usart_common.rs:37): 16 counts per unit, each BRR passes of a
-/// one-word loop at 6 HCLK, so 96 bit-times, plus <= 12 HCLK of outer loop
-/// per count, 4 us per unit.
+/// Select slots run 0..=15 units of tinyboot-ch32's `wait_bytes`: 16
+/// counts per unit, each BRR passes of a one-word loop at 6 HCLK, so 96
+/// bit-times, plus <= 12 HCLK of outer loop per count, 4 us per unit.
 const SLOT_MAX: u64 = 15;
 const SLOT_BITS: u64 = 96;
 const SLOT_PASS_NS: u64 = 4_000;
