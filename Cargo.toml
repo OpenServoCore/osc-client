@@ -46,17 +46,5 @@ wasm-bindgen-futures = { version = "0.4", optional = true }
 js-sys               = { version = "0.3", optional = true }
 
 [[example]]
-name = "fleet_smoke"
-required-features = ["nusb"]
-
-[[example]]
-name = "provision"
-required-features = ["nusb"]
-
-[[example]]
-name = "cycle_soak"
-required-features = ["nusb"]
-
-[[example]]
-name = "mute_probe"
+name = "read_register"
 required-features = ["nusb"]

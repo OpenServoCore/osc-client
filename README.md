@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 With the `fake-adapter` feature, `osc_client::fake::FakePipe::new(BaudRate::B1000000, &[1, 2])` takes the place of `NusbPipe::open()?` and opens a simulated adapter with servos 1 and 2.
 
-The `examples/` folder has four programs that run against real servos. `cargo run --example fleet_smoke` only reads from the bus. The other three write to the servos.
+`cargo run --example read_register -- 3` pings servo 3 and reads its position estimate. The example only reads from the bus.
 
 ### In the browser
 
