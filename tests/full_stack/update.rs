@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use osc_client::blocking::Client;
-use osc_client::boot::{Chosen, Device, Fate, Image, Phase, Progress, Report, Status};
+use osc_client::boot::{BootUid, Chosen, Device, Fate, Image, Phase, Progress, Report, TbStatus};
 use osc_client::fake::FakePipe;
 use osc_client::mgmt::{Found, Uid};
 use osc_client::pipe::{Pipe, PipeError};
@@ -12,12 +12,12 @@ use osc_client::{BaudRate, BusMode, Error, Id};
 use crate::support::{BOARD, fleet, image};
 
 /// Servo `i`'s tinyboot id: its ESIG, the osc UID's first 12 bytes.
-fn chip_uid(c: &mut Client<FakePipe>, i: usize) -> Vec<u8> {
-    c.pipe_mut().sim_mut().servo_uid(i)[..12].to_vec()
+fn chip_uid(c: &mut Client<FakePipe>, i: usize) -> BootUid {
+    BootUid(c.pipe_mut().sim_mut().servo_uid(i)[..12].to_vec())
 }
 
-fn dev(uid: &[u8], id: Option<u8>, fate: Fate) -> Device {
-    Device::new(uid.to_vec(), id.map(Id::new), fate)
+fn dev(uid: &BootUid, id: Option<u8>, fate: Fate) -> Device {
+    Device::new(uid.clone(), id.map(Id::new), fate)
 }
 
 fn fws(c: &mut Client<FakePipe>, ids: &[u8]) -> Vec<u16> {
@@ -60,7 +60,7 @@ fn update_installs_the_chosen_and_returns_the_fleet() {
                     uid,
                     written,
                     total,
-                } if written == total => done.push((uid.to_vec(), total)),
+                } if written == total => done.push((uid.clone(), total)),
                 _ => {}
             },
         )
@@ -87,7 +87,7 @@ fn update_leaves_a_bootloader_off_the_roster_waiting() {
     let mut c = fleet(&[1, 2, 3]);
     c.pipe_mut().sim_mut().start_in_bootloader(2);
     let v = tinyboot_protocol::pack_version(1, 2, 3);
-    let uids: Vec<Vec<u8>> = (0..3).map(|i| chip_uid(&mut c, i)).collect();
+    let uids: Vec<BootUid> = (0..3).map(|i| chip_uid(&mut c, i)).collect();
     let report = update(&mut c, &image(1002, BOARD, v), Chosen::All);
     assert_eq!(
         report.devices,
@@ -106,7 +106,7 @@ fn update_installs_only_the_chosen_ids() {
     let mut c = fleet(&[1, 2, 3]);
     let old = fws(&mut c, &[2])[0];
     let v = tinyboot_protocol::pack_version(1, 2, 3);
-    let uids: Vec<Vec<u8>> = (0..3).map(|i| chip_uid(&mut c, i)).collect();
+    let uids: Vec<BootUid> = (0..3).map(|i| chip_uid(&mut c, i)).collect();
     let report = update(
         &mut c,
         &image(1002, BOARD, v),
@@ -170,7 +170,7 @@ fn boot_steps_by_hand_install_a_bootloader_only_board() {
         listed.iter().map(|d| &d.uid).collect::<Vec<_>>(),
         [&want[0], &want[1]]
     );
-    let info = |uid: &[u8]| listed.iter().find(|d| d.uid == uid).expect("listed").info;
+    let info = |uid: &BootUid| listed.iter().find(|d| d.uid == *uid).expect("listed").info;
     assert_eq!(info(&board).app_version, 0xFFFF, "no app");
 
     let v = tinyboot_protocol::pack_version(1, 2, 3);
@@ -190,9 +190,9 @@ fn boot_steps_by_hand_install_a_bootloader_only_board() {
 #[test]
 fn update_records_a_failed_install_and_goes_on() {
     let mut c = fleet(&[1, 2, 3]);
-    let uids: Vec<Vec<u8>> = (0..3).map(|i| chip_uid(&mut c, i)).collect();
+    let uids: Vec<BootUid> = (0..3).map(|i| chip_uid(&mut c, i)).collect();
     let sim = c.pipe_mut().sim_mut();
-    sim.fail_next_boot(1, tinyboot_protocol::Cmd::Write, Status::WriteError);
+    sim.fail_next_boot(1, tinyboot_protocol::Cmd::Write, TbStatus::WriteError);
     let v = tinyboot_protocol::pack_version(1, 2, 3);
     let report = update(&mut c, &image(1002, BOARD, v), Chosen::All);
     assert_eq!(
@@ -201,7 +201,7 @@ fn update_records_a_failed_install_and_goes_on() {
             dev(
                 &uids[1],
                 Some(2),
-                Fate::Failed(Error::Boot(Status::WriteError))
+                Fate::Failed(Error::Boot(TbStatus::WriteError))
             ),
             dev(&uids[0], Some(1), Fate::Confirmed),
             dev(&uids[2], Some(3), Fate::Confirmed),
@@ -222,7 +222,10 @@ fn update_reports_a_chosen_id_nobody_has() {
         &image(1002, BOARD, 7),
         Chosen::Ids(vec![Id::new(7)]),
     );
-    assert_eq!(report.devices, [dev(&[], Some(7), Fate::NotFound)]);
+    assert_eq!(
+        report.devices,
+        [dev(&BootUid(Vec::new()), Some(7), Fate::NotFound)]
+    );
     assert!((0..2).all(|i| !c.pipe_mut().sim_mut().in_bootloader(i)));
     assert_eq!(fws(&mut c, &[1, 2]), old);
 }
@@ -267,7 +270,9 @@ fn an_update_that_loses_the_adapter_after_an_erase_returns_the_report_so_far() {
     let mut c = Client::connect(pipe).expect("connect");
     let sim = c.pipe_mut().pipe.sim_mut();
     sim.start_in_bootloader(2);
-    let uids: Vec<Vec<u8>> = (0..3).map(|i| sim.servo_uid(i)[..12].to_vec()).collect();
+    let uids: Vec<BootUid> = (0..3)
+        .map(|i| BootUid(sim.servo_uid(i)[..12].to_vec()))
+        .collect();
     let v = tinyboot_protocol::pack_version(1, 2, 3);
     let e = c
         .boot_update(
@@ -282,7 +287,7 @@ fn an_update_that_loses_the_adapter_after_an_erase_returns_the_report_so_far() {
     assert_eq!(
         e.report.devices,
         [
-            dev(&[], Some(7), Fate::NotFound),
+            dev(&BootUid(Vec::new()), Some(7), Fate::NotFound),
             dev(&uids[2], None, Fate::Waiting),
             dev(&uids[0], Some(1), Fate::Failed(lost)),
         ]

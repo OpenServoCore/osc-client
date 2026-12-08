@@ -9,8 +9,8 @@ use osc_protocol::wire::{Id, Inst};
 use osc_servo_abi::baud::BaudRate;
 
 use crate::boot::{
-    self, BootDevice, BootInfo, Chosen, Device, Image, Progress, Report, ResetFlags, Selected,
-    UpdateError, WriteFlags,
+    self, BootDevice, BootInfo, BootUid, Chosen, Device, Image, Progress, Report, ResetFlags,
+    Selected, UpdateError, WriteFlags,
 };
 use crate::calib::GearClass;
 use crate::client::{Chain, Ping, Reply, StreamReply, TbReply};
@@ -122,14 +122,14 @@ impl<P: Pipe> Client<P> {
         block_on(self.0.gread(ids, addr, count))
     }
 
-    pub fn gwrite(&mut self, addr: u16, count: u8, pairs: &[(Id, &[u8])]) -> Result<(), Error> {
+    pub fn gwrite(&mut self, addr: u16, count: u16, pairs: &[(Id, &[u8])]) -> Result<(), Error> {
         block_on(self.0.gwrite(addr, count, pairs))
     }
 
     pub fn gwrite_hold(
         &mut self,
         addr: u16,
-        count: u8,
+        count: u16,
         pairs: &[(Id, &[u8])],
     ) -> Result<(), Error> {
         block_on(self.0.gwrite_hold(addr, count, pairs))
@@ -244,7 +244,7 @@ impl<P: Pipe> Client<P> {
         block_on(self.0.boot_select(seed, prefix, bits))
     }
 
-    pub fn boot_discover(&mut self) -> Result<Vec<Vec<u8>>, Error> {
+    pub fn boot_discover(&mut self) -> Result<Vec<BootUid>, Error> {
         block_on(self.0.boot_discover())
     }
 
@@ -267,7 +267,7 @@ impl<P: Pipe> Client<P> {
     pub fn boot_reset(
         &mut self,
         flags: ResetFlags,
-        baud: Option<boot::BaudRate>,
+        baud: Option<boot::TbBaudRate>,
     ) -> Result<(), Error> {
         block_on(self.0.boot_reset(flags, baud))
     }
@@ -278,7 +278,7 @@ impl<P: Pipe> Client<P> {
 
     pub fn boot_install(
         &mut self,
-        uid: &[u8],
+        uid: &BootUid,
         image: &Image,
         progress: impl FnMut(u32, u32),
     ) -> Result<(), Error> {
@@ -300,7 +300,7 @@ impl<P: Pipe> Client<P> {
     pub fn boot_confirm(
         &mut self,
         waiting: &[Found],
-        installed: &[Vec<u8>],
+        installed: &[BootUid],
         version: u16,
     ) -> Result<Vec<Device>, Error> {
         block_on(self.0.boot_confirm(waiting, installed, version))

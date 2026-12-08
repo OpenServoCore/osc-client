@@ -30,7 +30,7 @@ use crate::session::{AdapterInfo, Record, Session, Tag};
 pub struct Status {
     /// GREAD list position; 0 for unicast; arrival order under ENUM collect.
     pub slot: u8,
-    pub id: u8,
+    pub id: Id,
     /// `None` only for a reserved result-code pattern (kept visible rather
     /// than dropped - a rogue-frame symptom).
     pub result: Option<ResultCode>,
@@ -382,7 +382,7 @@ impl<P: Pipe> Client<P> {
                 let inst = Inst::from_byte(f.inst);
                 Ok(Status {
                     slot,
-                    id: f.id,
+                    id: Id::new(f.id),
                     result: inst.result(),
                     alert: inst.alert(),
                     payload: f.payload.to_vec(),
@@ -468,7 +468,7 @@ impl<P: Pipe> Client<P> {
         }
         let [status] = <[Status; 1]>::try_from(reply.statuses)
             .map_err(|_| Error::UnexpectedReply("one status"))?;
-        if id.is_unicast() && status.id != id.as_byte() {
+        if id.is_unicast() && status.id != id {
             return Err(Error::UnexpectedReply("a status from the addressed id"));
         }
         match status.result {
@@ -631,10 +631,12 @@ impl<P: Pipe> Client<P> {
 
     /// Uniform GWRITE (silent unless a slice is missing - completes at TX
     /// end). `count` is the per-target data width; every pair must match it.
+    /// The wire carries it in one byte: a `count` past 255 is
+    /// [`Invalid::OutOfRange`] and not sent.
     pub async fn gwrite(
         &mut self,
         addr: u16,
-        count: u8,
+        count: u16,
         pairs: &[(Id, &[u8])],
     ) -> Result<(), Error> {
         self.gwrite_flags(addr, count, pairs, 0).await
@@ -644,7 +646,7 @@ impl<P: Pipe> Client<P> {
     pub async fn gwrite_hold(
         &mut self,
         addr: u16,
-        count: u8,
+        count: u16,
         pairs: &[(Id, &[u8])],
     ) -> Result<(), Error> {
         self.gwrite_flags(addr, count, pairs, Inst::FLAG_HOLD).await
@@ -653,10 +655,11 @@ impl<P: Pipe> Client<P> {
     async fn gwrite_flags(
         &mut self,
         addr: u16,
-        count: u8,
+        count: u16,
         pairs: &[(Id, &[u8])],
         flags: u8,
     ) -> Result<(), Error> {
+        let count = u8::try_from(count).map_err(|_| Invalid::OutOfRange)?;
         let mut p = vec![0u8; 4 + pairs.len() * (1 + count as usize)];
         let mut b = build::GwriteUniformBuilder::new(&mut p, addr, count).map_err(invalid)?;
         for (id, data) in pairs {
@@ -1039,6 +1042,17 @@ mod tests {
         assert_eq!(
             block_on(c.tb_exchange(Expect::None, 3, 0x0100_0000, 0, &[])).err(),
             Some(Error::Invalid(Invalid::OutOfRange))
+        );
+        assert_eq!(c.pipe_mut().sent.len(), 1, "only GET_INFO went out");
+    }
+
+    #[test]
+    fn a_gwrite_count_past_one_byte_answers_invalid_and_sends_nothing() {
+        let mut c = block_on(Client::connect(Scripted::new())).unwrap();
+        let data = [0u8; 256];
+        assert_eq!(
+            block_on(c.gwrite(0x100, 256, &[(Id::new(1), &data[..])])),
+            Err(Error::Invalid(Invalid::OutOfRange))
         );
         assert_eq!(c.pipe_mut().sent.len(), 1, "only GET_INFO went out");
     }

@@ -66,7 +66,11 @@ fn gread_chains_in_slot_order() {
     let ids = [Id::new(1), Id::new(2), Id::new(3)];
     let chain = c.gread(&ids, GOAL_VELOCITY, 4).expect("gread");
     assert_eq!(chain.timeout_slot, None);
-    let order: Vec<(u8, u8)> = chain.statuses.iter().map(|s| (s.slot, s.id)).collect();
+    let order: Vec<(u8, u8)> = chain
+        .statuses
+        .iter()
+        .map(|s| (s.slot, s.id.as_byte()))
+        .collect();
     assert_eq!(order, vec![(0, 1), (1, 2), (2, 3)]);
 }
 

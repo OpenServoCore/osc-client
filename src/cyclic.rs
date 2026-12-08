@@ -14,7 +14,7 @@ use crate::pipe::Pipe;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
     pub addr: u16,
-    pub count: u8,
+    pub count: u16,
     pub ids: Vec<Id>,
 }
 

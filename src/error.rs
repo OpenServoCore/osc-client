@@ -71,8 +71,8 @@ pub enum Invalid {
     /// `count` bytes wide, a payload list not one slice per `Cycle` slot, a
     /// select prefix shorter than its bit count.
     Mismatch,
-    /// A value the wire cannot carry: a zero `count`, a tinyboot address
-    /// past 24 bits, a reply window of 0.
+    /// A value the wire cannot carry: a zero `count`, a GWRITE `count` past
+    /// 255, a tinyboot address past 24 bits, a reply window of 0.
     OutOfRange,
     /// The bus is in another mode than the call needs.
     BusMode,

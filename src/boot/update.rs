@@ -13,7 +13,7 @@ use osc_adapter_protocol::code::BusMode;
 use osc_protocol::wire::Id;
 use osc_servo_abi::baud::BaudRate;
 
-use super::{BootInfo, CRC_NS_PER_BYTE, Image, MARGIN};
+use super::{BootInfo, BootUid, CRC_NS_PER_BYTE, Image, MARGIN};
 use crate::client::Client;
 use crate::error::{Error, Invalid, LinkError};
 use crate::mgmt::Found;
@@ -53,7 +53,7 @@ pub enum Progress<'a> {
     Phase(Phase),
     /// After each acked write of the install on `uid`, in image bytes.
     Bytes {
-        uid: &'a [u8],
+        uid: &'a BootUid,
         written: u32,
         total: u32,
     },
@@ -104,7 +104,7 @@ impl Chosen {
 #[non_exhaustive]
 pub struct Device {
     /// The tinyboot id.
-    pub uid: Vec<u8>,
+    pub uid: BootUid,
     /// The osc id on the session's roster; `None` off the roster.
     pub id: Option<Id>,
     pub fate: Fate,
@@ -112,7 +112,7 @@ pub struct Device {
 
 impl Device {
     /// One device's verdict, for a report built by hand.
-    pub fn new(uid: Vec<u8>, id: Option<Id>, fate: Fate) -> Self {
+    pub fn new(uid: BootUid, id: Option<Id>, fate: Fate) -> Self {
         Self { uid, id, fate }
     }
 }
@@ -127,7 +127,7 @@ pub struct Report {
 /// One waiting bootloader and its Info.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootDevice {
-    pub uid: Vec<u8>,
+    pub uid: BootUid,
     pub info: BootInfo,
 }
 
@@ -154,10 +154,10 @@ impl<P: Pipe> Client<P> {
         r.and(back).map(|()| out)
     }
 
-    /// The roster at the bus rate, each servo sent to its bootloader at `rate`
-    /// (an osc rate). A REBOOT that does not land leaves its servo in its
-    /// app, which the bootloader walk then misses. The bus must be in osc mode
-    /// and stays there.
+    /// The roster at the bus rate, each servo sent to its bootloader at
+    /// `rate`. A REBOOT that does not land leaves its servo in its app, which
+    /// the bootloader walk then misses. The bus must be in osc mode and stays
+    /// there.
     pub async fn boot_enter(&mut self, rate: BaudRate) -> Result<Vec<Found>, Error> {
         osc_mode(self)?;
         let roster = self.discover().await?;
@@ -188,7 +188,7 @@ impl<P: Pipe> Client<P> {
     pub async fn boot_confirm(
         &mut self,
         waiting: &[Found],
-        installed: &[Vec<u8>],
+        installed: &[BootUid],
         version: u16,
     ) -> Result<Vec<Device>, Error> {
         self.pause(APP_UP).await;
@@ -198,7 +198,7 @@ impl<P: Pipe> Client<P> {
             let uid = chip_uid(f);
             let fate = match after.iter().find(|g| chip_uid(g) == uid) {
                 None => Fate::NotBack,
-                Some(g) if installed.iter().any(|u| u == uid) => {
+                Some(g) if installed.contains(&uid) => {
                     version_fate(self, &after, g, version).await?
                 }
                 Some(_) => continue,
@@ -209,9 +209,9 @@ impl<P: Pipe> Client<P> {
     }
 
     /// Install `image` on the `chosen` roster servos in one session with the
-    /// whole fleet in its bootloader at `rate` (an osc rate, not
-    /// [`super::BaudRate`]). Bootloaders off the roster are reported and left
-    /// alone. The bus starts and ends in osc mode at its current rate.
+    /// whole fleet in its bootloader at `rate`. Bootloaders off the roster
+    /// are reported and left alone. The bus starts and ends in osc mode at
+    /// its current rate.
     /// Per-device failures land in the [`Report`]. `Err` is the adapter session
     /// itself, after one try to return the bus to osc mode, and carries the
     /// report up to the stop ([`UpdateError`] names the way to finish).
@@ -292,14 +292,14 @@ impl std::error::Error for UpdateError {
 #[derive(Default)]
 struct Judged {
     devices: Vec<Device>,
-    installed: Vec<(Vec<u8>, Id)>,
+    installed: Vec<(BootUid, Id)>,
 }
 
 impl Judged {
     fn stopped(mut self, error: Error) -> UpdateError {
         let installed = self.installed.into_iter();
         self.devices
-            .extend(installed.map(|(uid, id)| device(&uid, Some(id), Fate::Unconfirmed(None))));
+            .extend(installed.map(|(uid, id)| device(uid, Some(id), Fate::Unconfirmed(None))));
         UpdateError {
             report: Report {
                 devices: self.devices,
@@ -324,7 +324,7 @@ async fn session<P: Pipe>(
     if let Chosen::Ids(ids) = chosen {
         for (i, &id) in ids.iter().enumerate() {
             if !ids[..i].contains(&id) && !waiting.iter().any(|f| f.id == id) {
-                devices.push(device(&[], Some(id), Fate::NotFound));
+                devices.push(device(BootUid(Vec::new()), Some(id), Fate::NotFound));
             }
         }
     }
@@ -333,16 +333,17 @@ async fn session<P: Pipe>(
     progress(Progress::Phase(Phase::Walk));
     let walk = c.boot_discover().await?;
     // Roster servos the walk missed or whose install failed: already judged.
-    let mut done: Vec<&[u8]> = Vec::new();
+    let mut done: Vec<BootUid> = Vec::new();
     for f in &waiting {
-        if !walk.iter().any(|u| u == chip_uid(f)) {
-            done.push(chip_uid(f));
-            devices.push(device(chip_uid(f), Some(f.id), Fate::Missing));
+        let uid = chip_uid(f);
+        if !walk.contains(&uid) {
+            done.push(uid.clone());
+            devices.push(device(uid, Some(f.id), Fate::Missing));
         }
     }
     for uid in &walk {
-        if !waiting.iter().any(|f| chip_uid(f) == uid) {
-            devices.push(device(uid, None, Fate::Waiting));
+        if !waiting.iter().any(|f| chip_uid(f) == *uid) {
+            devices.push(device(uid.clone(), None, Fate::Waiting));
         }
     }
 
@@ -354,15 +355,15 @@ async fn session<P: Pipe>(
         }
         let bytes = |written, total| {
             progress(Progress::Bytes {
-                uid,
+                uid: &uid,
                 written,
                 total,
             })
         };
-        match c.boot_install(uid, image, bytes).await {
-            Ok(()) => installed.push((uid.to_vec(), f.id)),
+        match c.boot_install(&uid, image, bytes).await {
+            Ok(()) => installed.push((uid, f.id)),
             Err(e) if per_device(&e) => {
-                done.push(uid);
+                done.push(uid.clone());
                 devices.push(device(uid, Some(f.id), Fate::Failed(e)));
             }
             Err(e) => {
@@ -382,7 +383,7 @@ async fn session<P: Pipe>(
         .filter(|f| !done.contains(&chip_uid(f)))
         .copied()
         .collect();
-    let uids: Vec<Vec<u8>> = installed.iter().map(|(uid, _)| uid.clone()).collect();
+    let uids: Vec<BootUid> = installed.iter().map(|(uid, _)| uid.clone()).collect();
     devices.extend(c.boot_confirm(&back, &uids, image.version()).await?);
     installed.clear();
     Ok(())
@@ -395,16 +396,13 @@ fn osc_mode<P: Pipe>(c: &Client<P>) -> Result<(), Error> {
     Ok(())
 }
 
-fn chip_uid(f: &Found) -> &[u8] {
-    &f.uid.0[..CHIP_UID]
+/// The bootloader's id of a roster servo.
+fn chip_uid(f: &Found) -> BootUid {
+    BootUid(f.uid.0[..CHIP_UID].to_vec())
 }
 
-fn device(uid: &[u8], id: Option<Id>, fate: Fate) -> Device {
-    Device {
-        uid: uid.to_vec(),
-        id,
-        fate,
-    }
+fn device(uid: BootUid, id: Option<Id>, fate: Fate) -> Device {
+    Device { uid, id, fate }
 }
 
 /// A verdict on one device, not a broken adapter session.
