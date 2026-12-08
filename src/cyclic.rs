@@ -13,19 +13,38 @@ use crate::pipe::Pipe;
 /// One uniform GWRITE group: `count` bytes at `addr` for each listed target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
+    /// The first address written.
     pub addr: u16,
+    /// The bytes written to each servo, 1 to 255.
     pub count: u16,
+    /// The servos, in the order of their payload slots.
     pub ids: Vec<Id>,
 }
 
-/// The read half of a step: a raw span, or a pre-configured profile slot
-/// (protocol sec 4.2) when the interesting registers don't sit contiguously.
+/// The read half of a step: a span of the table, or a profile slot
+/// (protocol sec 4.2) when the registers to read are not next to each other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Telemetry {
-    Span { ids: Vec<Id>, addr: u16, count: u16 },
-    Profile { ids: Vec<Id>, slot: u8 },
+    /// A group read of `count` bytes at `addr` from each of `ids`.
+    Span {
+        /// The servos, in list order.
+        ids: Vec<Id>,
+        /// The first address read.
+        addr: u16,
+        /// The bytes read from each servo.
+        count: u16,
+    },
+    /// A group read of the profile slot `slot` from each of `ids`.
+    Profile {
+        /// The servos, in list order.
+        ids: Vec<Id>,
+        /// The profile slot each servo was set up with.
+        slot: u8,
+    },
 }
 
+/// One step of a control loop, set up once: held group writes, one COMMIT,
+/// then a telemetry group read. [`Client::step`] runs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cycle {
     groups: Vec<Group>,
@@ -33,22 +52,29 @@ pub struct Cycle {
 }
 
 impl Cycle {
+    /// A cycle that writes `groups` in this order and then reads
+    /// `telemetry`.
     pub fn new(groups: Vec<Group>, telemetry: Telemetry) -> Self {
         Self { groups, telemetry }
     }
 
-    /// Payload slots of one step, group-major: `payloads[k]` feeds the k-th
-    /// (group, id) pair in declaration order and must be `count` bytes wide.
+    /// The number of payload slots of one step. The slots run group by
+    /// group, and `payloads[k]` feeds the k-th (group, id) pair in the order the
+    /// groups list them, and it is that group's `count` bytes wide.
     pub fn payload_slots(&self) -> usize {
         self.groups.iter().map(|g| g.ids.len()).sum()
     }
 }
 
 impl<P: Pipe> Client<P> {
-    /// One hot-loop exchange of `cycle`. `payloads` is group-major (see
-    /// [`Cycle::payload_slots`]); a wrong slot count or slice width is a
-    /// caller bug and answers [`Invalid::Mismatch`] without touching the
-    /// wire.
+    /// Runs one step of `cycle` with `payloads` (see
+    /// [`Cycle::payload_slots`]) and returns the telemetry chain. A wrong
+    /// slot count or slice width is [`Invalid::Mismatch`], and nothing is
+    /// sent. Any other error stops the step where it occurs. The held writes
+    /// of the groups already sent stay staged on the servos, and the next
+    /// COMMIT applies them. A later group the client refuses is such an
+    /// error: a `count` of 0 or past 255, no ids, or more data than a frame
+    /// holds.
     pub async fn step(&mut self, cycle: &Cycle, payloads: &[&[u8]]) -> Result<Chain, Error> {
         let widths = cycle
             .groups

@@ -15,10 +15,13 @@ use crate::boot::InstallError;
 use crate::pipe::PipeError;
 use crate::pos_lut::LutError;
 
+/// The error of every call, by the layer that produced it.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Error {
+    /// The pipe failed, or delivered nothing within the guard.
     Pipe(PipeError),
+    /// The adapter refused the request, or the record stream broke.
     Link(LinkError),
     /// The client refused the caller's input: nothing was sent.
     Invalid(Invalid),
@@ -29,14 +32,16 @@ pub enum Error {
     /// request's id list, of the first servo that did not answer: 0 for a
     /// request to one servo or one bootloader.
     Timeout {
+        /// The list position of the first servo that did not answer.
         slot: u8,
     },
-    /// The servo answered this result code.
+    /// The servo refused the instruction with this result code (protocol
+    /// sec 4.3). The session is still in step.
     Servo(ResultCode),
     /// A tinyboot reply whose status is not `Ok`.
     Boot(BootStatus),
-    /// The descriptor cannot name what the call needs (a field): the servo
-    /// was never asked.
+    /// The descriptor has no field the call needs, or has it at an address
+    /// the call cannot use. The text names the field and the model.
     Descriptor(String),
     /// A position table write that did not go live.
     Lut(LutError),
@@ -82,17 +87,24 @@ pub enum Invalid {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LinkError {
-    /// The adapter answered ERROR (adapter-protocol sec 3.4).
+    /// The adapter refused the request with this code (adapter-protocol
+    /// sec 3.4), and nothing went on the bus. After the code `Framing`, the
+    /// adapter ignores every request until a new session opens. The caller
+    /// then opens a new pipe and connects again.
     Rejected(ErrorCode),
-    /// A record the session cannot reconcile (wrong seq or kind, a record
-    /// for nothing outstanding): an adapter-invariant breach on a reliable
-    /// pipe. The session is lost; connect again.
+    /// A record the session cannot match to the request in flight (a wrong
+    /// seq or kind, or a record for no request). On a pipe that keeps its
+    /// promises the adapter never sends one. The session is lost, and the
+    /// caller opens a new pipe and connects again.
     Desync(String),
-    /// A record that does not parse at all.
+    /// A response record, or a result or frame inside one, that does not
+    /// parse. When the record itself does not parse, the client cannot read
+    /// past it, and every later call answers `Malformed`. The caller then
+    /// opens a new pipe and connects again.
     Malformed,
     /// The adapter lost the reply before it copied it out, because its
-    /// receive ring was overrun. The servo did answer; what it answered is
-    /// not known.
+    /// receive buffer was overrun. The servo did answer, but what it
+    /// answered is not known.
     Overrun,
     /// The adapter speaks another version of the adapter protocol: it takes
     /// no request but GET_INFO and ADAPTER_IAP (adapter-protocol sec 4), so
