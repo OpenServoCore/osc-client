@@ -11,7 +11,9 @@ use osc_servo_abi::device;
 use tinyboot_protocol::crc::{CRC_INIT, crc16};
 use tinyboot_protocol::{COMPAT_UNSET, EraseData, InfoData, VerifyData};
 
-pub use tinyboot_protocol::{BaudRate, Cmd, ResetFlags, Status, WriteFlags, unpack_version};
+pub use tinyboot_protocol::{
+    BaudRate as TbBaudRate, Cmd, ResetFlags, Status as TbStatus, WriteFlags, unpack_version,
+};
 
 mod update;
 pub use update::{
@@ -22,12 +24,45 @@ use crate::client::{Client, TbFrame, TbReply};
 use crate::error::{Error, Invalid, LinkError};
 use crate::pipe::Pipe;
 
-/// The devices a [`Client::boot_select`] drew: each clean reply's id, as
-/// the device sent it (least significant byte first), and the garble the
-/// exchange heard. Any garble means more than one device answered.
+/// A bootloader's device id, as the device sends it (least significant
+/// byte first). It prints as hex, most significant byte first, as
+/// [`crate::mgmt::Uid`] does.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BootUid(pub Vec<u8>);
+
+impl BootUid {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Vec<u8>> for BootUid {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
+impl fmt::Display for BootUid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for b in self.0.iter().rev() {
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for BootUid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+/// The devices a [`Client::boot_select`] drew: each clean reply's id and
+/// the garble the exchange heard. Any garble means more than one device
+/// answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selected {
-    pub ids: Vec<Vec<u8>>,
+    pub ids: Vec<BootUid>,
     pub garble: u16,
 }
 
@@ -44,7 +79,7 @@ pub struct BootInfo {
     pub app_version: u16,
     /// 0 bootloader, 1 app.
     pub mode: u8,
-    /// Stored [`BaudRate`] index, `0xFF` the build default.
+    /// Stored [`TbBaudRate`] index, `0xFF` the build default.
     pub boot_baud: u8,
     pub compat: u32,
     /// Largest request payload the device accepts.
@@ -84,7 +119,7 @@ impl<P: Pipe> Client<P> {
     /// or more ids share, `W` the ids found by their whole length, which need
     /// no confirm. The walk leaves the selection to its last probe: select
     /// by full id before any other command.
-    pub async fn boot_discover(&mut self) -> Result<Vec<Vec<u8>>, Error> {
+    pub async fn boot_discover(&mut self) -> Result<Vec<BootUid>, Error> {
         const FULL: u8 = (MAX_UID * 8) as u8;
         const FULL_DEPTH_RETRIES: usize = 3;
         let mut seed = 0;
@@ -112,12 +147,12 @@ impl<P: Pipe> Client<P> {
             let split = match p {
                 Probe::Empty => false,
                 // A prefix as long as the id selects that device alone.
-                Probe::One(id) if usize::from(bits) >= id.len().min(MAX_UID as usize) * 8 => {
+                Probe::One(id) if usize::from(bits) >= id.0.len().min(MAX_UID as usize) * 8 => {
                     found.push(id);
                     false
                 }
                 Probe::One(id) => {
-                    let set = id[bits as usize / 8] >> (bits % 8) & 1 == 1;
+                    let set = id.0[bits as usize / 8] >> (bits % 8) & 1 == 1;
                     let (own, other) = if set { (one, prefix) } else { (prefix, one) };
                     let mine = probe(self, &mut seed, &own, bits + 1).await?;
                     let mut rest = probe(self, &mut seed, &other, bits + 1).await?;
@@ -183,7 +218,7 @@ impl<P: Pipe> Client<P> {
     pub async fn boot_reset(
         &mut self,
         flags: ResetFlags,
-        baud: Option<BaudRate>,
+        baud: Option<TbBaudRate>,
     ) -> Result<(), Error> {
         let (flags, addr) = match baud {
             Some(b) => (flags | ResetFlags::BAUD, b as u32),
@@ -218,7 +253,7 @@ impl<P: Pipe> Client<P> {
     /// write, in image bytes. The selection is left on `uid`.
     pub async fn boot_install(
         &mut self,
-        uid: &[u8],
+        uid: &BootUid,
         image: &Image,
         mut progress: impl FnMut(u32, u32),
     ) -> Result<(), Error> {
@@ -292,7 +327,7 @@ impl<P: Pipe> Client<P> {
 enum Probe {
     Empty,
     /// One clean reply and no garble: its CRC checked, the id as sent.
-    One(Vec<u8>),
+    One(BootUid),
     /// More than one reply, or any garble.
     Many,
 }
@@ -445,7 +480,8 @@ impl From<InstallError> for Error {
 }
 
 /// Select the device whose full id is `uid` and no other.
-async fn select_one<P: Pipe>(c: &mut Client<P>, uid: &[u8]) -> Result<(), Error> {
+async fn select_one<P: Pipe>(c: &mut Client<P>, uid: &BootUid) -> Result<(), Error> {
+    let uid = uid.as_bytes();
     if uid.is_empty() {
         return Err(Invalid::Empty.into());
     }
@@ -453,7 +489,7 @@ async fn select_one<P: Pipe>(c: &mut Client<P>, uid: &[u8]) -> Result<(), Error>
         return Err(Invalid::TooLong.into());
     }
     let s = c.boot_select(0, uid, (uid.len() * 8) as u8).await?;
-    if s.garble != 0 || s.ids.as_slice() != [uid] {
+    if s.garble != 0 || !matches!(s.ids.as_slice(), [one] if one.as_bytes() == uid) {
         return Err(InstallError::NoDevice.into());
     }
     Ok(())
@@ -510,7 +546,7 @@ fn selected(r: TbReply) -> Result<Selected, Error> {
     let ids = r
         .frames
         .iter()
-        .map(|f| check(f, Cmd::Select, 0).map(<[u8]>::to_vec))
+        .map(|f| check(f, Cmd::Select, 0).map(|id| BootUid(id.to_vec())))
         .collect::<Result<_, _>>()?;
     Ok(Selected {
         ids,
@@ -527,7 +563,7 @@ fn check(f: &TbFrame, cmd: Cmd, addr: u32) -> Result<&[u8], Error> {
         return Err(BAD_ECHO);
     }
     match status(f.status) {
-        Some(Status::Ok) => Ok(&f.data),
+        Some(TbStatus::Ok) => Ok(&f.data),
         Some(s) => Err(Error::Boot(s)),
         None => Err(Error::UnexpectedReply(
             "a tinyboot status the protocol defines",
@@ -536,16 +572,16 @@ fn check(f: &TbFrame, cmd: Cmd, addr: u32) -> Result<&[u8], Error> {
 }
 
 /// A reply's status byte, `None` outside the protocol's codes.
-pub fn status(b: u8) -> Option<Status> {
+pub fn status(b: u8) -> Option<TbStatus> {
     Some(match b {
-        0x00 => Status::Request,
-        0x01 => Status::Ok,
-        0x02 => Status::WriteError,
-        0x03 => Status::CrcMismatch,
-        0x04 => Status::AddrOutOfBounds,
-        0x05 => Status::Unsupported,
-        0x06 => Status::PayloadOverflow,
-        0x07 => Status::Incompatible,
+        0x00 => TbStatus::Request,
+        0x01 => TbStatus::Ok,
+        0x02 => TbStatus::WriteError,
+        0x03 => TbStatus::CrcMismatch,
+        0x04 => TbStatus::AddrOutOfBounds,
+        0x05 => TbStatus::Unsupported,
+        0x06 => TbStatus::PayloadOverflow,
+        0x07 => TbStatus::Incompatible,
         _ => return None,
     })
 }
@@ -703,7 +739,12 @@ mod tests {
 
     /// A reply as a device sends it, reduced to the FRAME's frame
     /// (adapter-protocol sec 8.2): sync, length and CRC stripped.
-    fn device_reply(cmd: Cmd, status: Status, addr: u32, fill: impl FnOnce(&mut Frame)) -> TbFrame {
+    fn device_reply(
+        cmd: Cmd,
+        status: TbStatus,
+        addr: u32,
+        fill: impl FnOnce(&mut Frame),
+    ) -> TbFrame {
         let mut f = Frame::<DEFAULT_PAYLOAD>::default();
         f.cmd = cmd;
         f.status = status;
@@ -749,7 +790,7 @@ mod tests {
 
     #[test]
     fn info_decodes_the_device_struct() {
-        let f = device_reply(Cmd::Info, Status::Ok, 0, |f| {
+        let f = device_reply(Cmd::Info, TbStatus::Ok, 0, |f| {
             f.data.info = INFO;
             f.len = InfoData::SIZE;
         });
@@ -789,7 +830,7 @@ mod tests {
 
     #[test]
     fn info_short_payload_is_an_unexpected_reply() {
-        let f = device_reply(Cmd::Info, Status::Ok, 0, |f| {
+        let f = device_reply(Cmd::Info, TbStatus::Ok, 0, |f| {
             f.data.info = INFO;
             f.len = InfoData::SIZE - 1;
         });
@@ -798,7 +839,7 @@ mod tests {
 
     #[test]
     fn verify_decodes_the_crc() {
-        let f = device_reply(Cmd::Verify, Status::Ok, 4096, |f| {
+        let f = device_reply(Cmd::Verify, TbStatus::Ok, 4096, |f| {
             f.data.verify = VerifyData { crc: 0xBEEF };
             f.len = 2;
         });
@@ -807,7 +848,7 @@ mod tests {
 
     #[test]
     fn verify_short_payload_is_an_unexpected_reply() {
-        let f = device_reply(Cmd::Verify, Status::Ok, 4096, |f| raw(f, &[0xEF]));
+        let f = device_reply(Cmd::Verify, TbStatus::Ok, 4096, |f| raw(f, &[0xEF]));
         assert_eq!(
             check(&f, Cmd::Verify, 4096).and_then(crc_from),
             Err(Error::UnexpectedReply("a 2-byte CRC"))
@@ -817,7 +858,7 @@ mod tests {
     #[test]
     fn empty_replies_check_ok() {
         for (cmd, addr) in [(Cmd::Erase, 0x400), (Cmd::Write, 0x500), (Cmd::Reset, 13)] {
-            let f = device_reply(cmd, Status::Ok, addr, |_| {});
+            let f = device_reply(cmd, TbStatus::Ok, addr, |_| {});
             assert_eq!(check(&f, cmd, addr), Ok(&[][..]), "{cmd:?}");
         }
     }
@@ -825,12 +866,12 @@ mod tests {
     #[test]
     fn non_ok_status_is_a_boot_error() {
         for s in [
-            Status::WriteError,
-            Status::CrcMismatch,
-            Status::AddrOutOfBounds,
-            Status::Unsupported,
-            Status::PayloadOverflow,
-            Status::Incompatible,
+            TbStatus::WriteError,
+            TbStatus::CrcMismatch,
+            TbStatus::AddrOutOfBounds,
+            TbStatus::Unsupported,
+            TbStatus::PayloadOverflow,
+            TbStatus::Incompatible,
         ] {
             let f = device_reply(Cmd::Erase, s, 0x400, |_| {});
             assert_eq!(check(&f, Cmd::Erase, 0x400), Err(Error::Boot(s)));
@@ -839,7 +880,7 @@ mod tests {
 
     #[test]
     fn unknown_status_byte_is_an_unexpected_reply() {
-        let mut f = device_reply(Cmd::Erase, Status::Ok, 0x400, |_| {});
+        let mut f = device_reply(Cmd::Erase, TbStatus::Ok, 0x400, |_| {});
         f.status = 0x08;
         assert_eq!(
             check(&f, Cmd::Erase, 0x400),
@@ -851,7 +892,7 @@ mod tests {
 
     #[test]
     fn wrong_echo_is_an_unexpected_reply() {
-        let f = device_reply(Cmd::Write, Status::Ok, 0x500, |_| {});
+        let f = device_reply(Cmd::Write, TbStatus::Ok, 0x500, |_| {});
         assert_eq!(check(&f, Cmd::Erase, 0x500), Err(BAD_ECHO));
         assert_eq!(check(&f, Cmd::Write, 0x600), Err(BAD_ECHO));
     }
@@ -867,12 +908,12 @@ mod tests {
         let a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
         let b = [0xC0; 12];
         let frames = [a, b]
-            .map(|id| device_reply(Cmd::Select, Status::Ok, 0, |f| raw(f, &id)))
+            .map(|id| device_reply(Cmd::Select, TbStatus::Ok, 0, |f| raw(f, &id)))
             .to_vec();
         assert_eq!(
             selected(reply(frames, Outcome::Complete, 7)),
             Ok(Selected {
-                ids: vec![a.to_vec(), b.to_vec()],
+                ids: vec![BootUid(a.to_vec()), BootUid(b.to_vec())],
                 garble: 7,
             })
         );
@@ -880,7 +921,7 @@ mod tests {
 
     #[test]
     fn select_reply_with_wrong_echo_is_an_unexpected_reply() {
-        let f = device_reply(Cmd::Info, Status::Ok, 0, |f| raw(f, &[1; 12]));
+        let f = device_reply(Cmd::Info, TbStatus::Ok, 0, |f| raw(f, &[1; 12]));
         assert_eq!(
             selected(reply(vec![f], Outcome::Complete, 0)),
             Err(BAD_ECHO)

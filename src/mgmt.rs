@@ -17,12 +17,19 @@ use crate::pipe::Pipe;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Uid(pub [u8; UID_LEN]);
 
-impl std::fmt::Debug for Uid {
+/// Hex, most significant byte first.
+impl std::fmt::Display for Uid {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for b in self.0.iter().rev() {
             write!(f, "{b:02x}")?;
         }
         Ok(())
+    }
+}
+
+impl std::fmt::Debug for Uid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
     }
 }
 
@@ -94,7 +101,7 @@ async fn probe<P: Pipe>(
             if matches_prefix(&uid, prefix, len) {
                 Verdict::Candidate(Found {
                     uid: Uid(uid),
-                    id: Id::new(s.id),
+                    id: s.id,
                 })
             } else {
                 Verdict::Collision
@@ -410,7 +417,7 @@ fn expect_ok_from(reply: &Reply, id: Id) -> Result<(), Error> {
         return Err(Error::Timeout { slot });
     }
     match reply.statuses.as_slice() {
-        [s] if s.id == id.as_byte() => match s.result {
+        [s] if s.id == id => match s.result {
             Some(ResultCode::Ok) => Ok(()),
             Some(code) => Err(Error::Servo(code)),
             None => Err(Error::UnexpectedReply("a result code the protocol defines")),

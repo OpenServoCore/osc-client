@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use osc_client::blocking::Client;
-use osc_client::boot::{BootInfo, InstallError, ResetFlags, Selected, Status, WriteFlags};
+use osc_client::boot::{
+    BootInfo, BootUid, InstallError, ResetFlags, Selected, TbStatus, WriteFlags,
+};
 use osc_client::fake::FakePipe;
 use osc_client::pipe::{Pipe, PipeError};
 use osc_client::{BaudRate, BusMode, Error, Id};
@@ -75,7 +77,7 @@ fn firmware_update_round_trip() {
     assert_eq!(
         c.boot_select(0, &esig, 96).expect("select"),
         Selected {
-            ids: vec![esig],
+            ids: vec![BootUid(esig)],
             garble: 0,
         }
     );
@@ -113,7 +115,7 @@ fn boot_select_hears_two_devices_in_their_slots() {
     assert_eq!(
         c.boot_select(0, &[], 0).expect("select"),
         Selected {
-            ids: vec![a[..12].to_vec(), b[..12].to_vec()],
+            ids: vec![BootUid(a[..12].to_vec()), BootUid(b[..12].to_vec())],
             garble: 0,
         }
     );
@@ -137,11 +139,11 @@ fn boot_refuses_a_foreign_image_and_a_reset_mid_update() {
     c.boot_write(0, &img, WriteFlags::FLUSH).expect("write");
     assert_eq!(
         c.boot_verify(26).unwrap_err(),
-        Error::Boot(Status::Incompatible)
+        Error::Boot(TbStatus::Incompatible)
     );
     assert_eq!(
         c.boot_reset(ResetFlags::empty(), None).unwrap_err(),
-        Error::Boot(Status::Unsupported)
+        Error::Boot(TbStatus::Unsupported)
     );
 }
 
@@ -161,7 +163,7 @@ fn boot_install_writes_one_device_and_leaves_the_other() {
     let v = tinyboot_protocol::pack_version(1, 2, 3);
     let img = image(1002, BOARD, v);
     let mut seen = Vec::new();
-    c.boot_install(&a[..12], &img, |w, t| seen.push((w, t)))
+    c.boot_install(&BootUid(a[..12].to_vec()), &img, |w, t| seen.push((w, t)))
         .expect("install");
     assert_eq!(seen, [240, 480, 720, 960, 1002].map(|w| (w, 1002)).to_vec());
     assert_eq!(app_version(&mut c, &b[..12]), 0xFFFF, "untouched");
@@ -180,12 +182,18 @@ fn boot_install_refuses_a_foreign_or_oversized_image_unerased() {
     let uid = [0x42; UID_LEN];
     let mut c = boot_fleet(&[uid]);
     let v = tinyboot_protocol::pack_version(1, 0, 0);
-    c.boot_install(&uid[..12], &image(26, BOARD, v), |_, _| {})
-        .expect("install");
+    c.boot_install(
+        &BootUid(uid[..12].to_vec()),
+        &image(26, BOARD, v),
+        |_, _| {},
+    )
+    .expect("install");
 
     let foreign = image(26, "another-board", 2);
     assert_eq!(
-        c.boot_install(&uid[..12], &foreign, |_, _| panic!("written")),
+        c.boot_install(&BootUid(uid[..12].to_vec()), &foreign, |_, _| panic!(
+            "written"
+        )),
         Err(Error::Install(InstallError::Incompatible {
             image: tinyboot_protocol::compat_key("another-board"),
             device: tinyboot_protocol::compat_key(BOARD),
@@ -195,7 +203,9 @@ fn boot_install_refuses_a_foreign_or_oversized_image_unerased() {
 
     let huge = image(58_114, BOARD, 2);
     assert_eq!(
-        c.boot_install(&uid[..12], &huge, |_, _| panic!("written")),
+        c.boot_install(&BootUid(uid[..12].to_vec()), &huge, |_, _| panic!(
+            "written"
+        )),
         Err(Error::Install(InstallError::TooLarge {
             size: 58_114,
             capacity: 58_112,
@@ -211,10 +221,10 @@ fn boot_install_returns_the_device_status() {
     let img = image(1002, BOARD, 1);
     for cmd in [tinyboot_protocol::Cmd::Erase, tinyboot_protocol::Cmd::Write] {
         let sim = c.pipe_mut().pipe.sim_mut();
-        sim.fail_next_boot(0, cmd, Status::WriteError);
+        sim.fail_next_boot(0, cmd, TbStatus::WriteError);
         assert_eq!(
-            c.boot_install(&uid[..12], &img, |_, _| {}),
-            Err(Error::Boot(Status::WriteError)),
+            c.boot_install(&BootUid(uid[..12].to_vec()), &img, |_, _| {}),
+            Err(Error::Boot(TbStatus::WriteError)),
             "{cmd:?}"
         );
     }
@@ -224,7 +234,7 @@ fn boot_install_returns_the_device_status() {
 fn boot_install_on_an_absent_id_finds_no_device() {
     let mut c = boot_fleet(&[[0x42; UID_LEN]]);
     assert_eq!(
-        c.boot_install(&[0x43; 12], &image(26, BOARD, 1), |_, _| {}),
+        c.boot_install(&BootUid(vec![0x43; 12]), &image(26, BOARD, 1), |_, _| {}),
         Err(Error::Install(InstallError::NoDevice))
     );
 }
@@ -232,7 +242,7 @@ fn boot_install_on_an_absent_id_finds_no_device() {
 #[test]
 fn boot_discover_on_an_empty_bus_finds_nothing() {
     let mut c = boot_fleet(&[]);
-    assert_eq!(c.boot_discover().expect("discover"), Vec::<Vec<u8>>::new());
+    assert_eq!(c.boot_discover().expect("discover"), Vec::<BootUid>::new());
 }
 
 #[test]
@@ -241,7 +251,7 @@ fn boot_discover_finds_one_device() {
     let mut c = boot_fleet(&[uid]);
     assert_eq!(
         c.boot_discover().expect("discover"),
-        vec![uid[..12].to_vec()]
+        vec![BootUid(uid[..12].to_vec())]
     );
 }
 
@@ -302,7 +312,7 @@ fn boot_discover_walks_a_fleet_in_the_fewest_probes() {
         g,
     ];
     let mut c = boot_fleet(&uids);
-    let mut want: Vec<Vec<u8>> = uids.iter().map(|u| u[..12].to_vec()).collect();
+    let mut want: Vec<BootUid> = uids.iter().map(|u| BootUid(u[..12].to_vec())).collect();
     want.sort();
 
     let root = c.boot_select(0, &[], 0).expect("select");
@@ -314,7 +324,7 @@ fn boot_discover_walks_a_fleet_in_the_fewest_probes() {
 
     c.pipe_mut().sends = 0;
     assert_eq!(c.boot_discover().expect("discover"), want);
-    let ids: Vec<&[u8]> = want.iter().map(Vec::as_slice).collect();
+    let ids: Vec<&[u8]> = want.iter().map(BootUid::as_bytes).collect();
     let shared = shared_prefixes(&ids);
     let whole = whole_length(&ids);
     assert_eq!(whole, 2);
@@ -337,7 +347,10 @@ fn boot_discover_confirms_a_lone_reply_past_a_deaf_device() {
     w[11] = 0x33;
     x[2] = 0b010;
     x[11] = 0x77;
-    let mut want: Vec<Vec<u8>> = [v, w, x].iter().map(|u| u[..12].to_vec()).collect();
+    let mut want: Vec<BootUid> = [v, w, x]
+        .iter()
+        .map(|u| BootUid(u[..12].to_vec()))
+        .collect();
     want.sort();
 
     let mut c = boot_fleet(&[v, w, x]);
