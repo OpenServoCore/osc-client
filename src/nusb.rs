@@ -19,6 +19,9 @@ use crate::pipe::{
 const IN_CAP: usize = 4096;
 const IN_DEPTH: usize = 128;
 
+/// A [`Pipe`] to one adapter over USB bulk transfers. Opening one opens a
+/// new session (adapter-protocol sec 11.3), which drops whatever an earlier
+/// client left queued.
 pub struct NusbPipe {
     interface: nusb::Interface,
     rx: Queue<RequestBuffer>,

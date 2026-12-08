@@ -24,71 +24,97 @@ use crate::error::{Error, Invalid, LinkError};
 use crate::pipe::{Pipe, PipeError};
 use crate::session::{AdapterInfo, Record, Session, Tag};
 
-/// One decoded status frame: the responder's verdict plus payload.
+/// One status frame from a servo: its result code, its ALERT flag and its
+/// payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Status {
-    /// GREAD list position; 0 for unicast; arrival order under ENUM collect.
+    /// The position of the reply: the list position in a group read, 0 for
+    /// a single reply, the arrival order when replies are collected.
     pub slot: u8,
+    /// The id the status frame names.
     pub id: Id,
-    /// `None` only for a reserved result-code pattern (kept visible rather
-    /// than dropped - a rogue-frame symptom).
+    /// The result code. `None` for a reserved code, which no servo of this
+    /// protocol version sends, so it points to a frame from another sender.
     pub result: Option<ResultCode>,
-    /// Device-level alarm (protocol sec 4.3 layer 3): the node's fault
-    /// register is nonzero. Orthogonal to `result`.
+    /// The device-level alarm (protocol sec 4.3). It is set while the
+    /// servo's fault register is nonzero, whatever `result` is.
     pub alert: bool,
+    /// The payload: the bytes read, or empty for an acknowledgement or a
+    /// refusal.
     pub payload: Vec<u8>,
 }
 
-/// The raw digest of one command: streamed statuses plus its terminal.
+/// The reply to one [`Client::exchange`]: the status frames received and the
+/// adapter's result for the request (adapter-protocol sec 7.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Reply {
+    /// The clean status frames, in arrival order.
     pub statuses: Vec<Status>,
+    /// How the exchange ended. A `Timeout` is part of the reply, not an
+    /// error.
     pub outcome: Outcome,
-    /// Adapter tick at the DONE; [`Client::ticks`] converts.
+    /// The adapter tick at which the exchange ended. The difference of two
+    /// ticks is a span, which [`Client::ticks`] converts to time.
     pub tick: u32,
-    /// Ring bytes that anchored no clean status during the await.
+    /// Received bytes that formed no clean status frame: noise, CRC
+    /// failures and replies that collided.
     pub garble: u16,
-    /// Garble after the last clean frame (the protocol sec 8.2 trailing-energy bit).
+    /// Garble arrived after the last clean frame (protocol sec 8.2).
     pub trailing: bool,
-    /// Whole adapter RX rings lost unread (the PC stopped draining USB);
-    /// the garble and seq holes that follow are their wreckage.
+    /// Whole adapter receive buffers lost before the adapter read them,
+    /// because the client did not read its records in time, or the carrier
+    /// is slower than the bus (adapter-protocol sec 7.2). Garble and gaps in
+    /// a burst's sequence numbers that follow a lap can come from the lost
+    /// bytes.
     pub laps: u16,
 }
 
-/// One collected TEL burst. `frames` are the CRC-clean `Stream` statuses in
-/// arrival order (payload byte 0 is the stream_seq - a corrupt frame is
-/// dropped by the adapter and shows up as `garble` plus a seq gap).
+/// One telemetry burst, as [`Client::exchange_stream`] collects it. Payload
+/// byte 0 of each frame is the burst's sequence number (protocol sec 4.4).
+/// The adapter drops a corrupt frame, which then shows as `garble` and a gap
+/// in that number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StreamReply {
-    /// The arm's own ack, when the instruction owed one (a broadcast or
-    /// NOREPLY arm owes none).
+    /// The reply to the instruction that armed the burst, when it owed one.
+    /// A broadcast or NOREPLY instruction owes none.
     pub ack: Option<Status>,
+    /// The clean burst frames (result `Stream`), in arrival order.
     pub frames: Vec<Status>,
-    /// `Complete` at the LAST-flagged frame; `Timeout` when the window
-    /// expired first.
+    /// `Complete` at the frame marked LAST, `Timeout` when the window ended
+    /// first.
     pub outcome: Outcome,
+    /// See [`Reply::tick`].
     pub tick: u32,
-    /// Engine-counted clean statuses (ack + frames) - a cross-check
-    /// against record loss.
+    /// The clean statuses the adapter counted, the ack and the frames
+    /// together, to check against those that arrived.
     pub statuses: u16,
+    /// See [`Reply::garble`].
     pub garble: u16,
+    /// See [`Reply::trailing`].
     pub trailing: bool,
     /// See [`Reply::laps`].
     pub laps: u16,
 }
 
-/// One clean tinyboot reply (adapter-protocol sec 8.2), sync word, length
-/// and CRC stripped.
+/// One clean tinyboot reply (adapter-protocol sec 8.2), without its sync
+/// word, length and CRC.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TbFrame {
+    /// The position of the reply: 0 for a single reply, the arrival order
+    /// when replies are collected.
     pub slot: u8,
+    /// The tinyboot command byte.
     pub cmd: u8,
+    /// The tinyboot status byte.
     pub status: u8,
+    /// The 24-bit address field.
     pub addr: u32,
+    /// The flags byte.
     pub flags: u8,
+    /// The data after the header.
     pub data: Vec<u8>,
 }
 
@@ -106,45 +132,73 @@ impl TbFrame {
     }
 }
 
-/// The digest of one TB_EXCHANGE: its clean replies plus its terminal.
+/// The reply to one [`Client::tb_exchange`]: the clean tinyboot frames
+/// received and the adapter's result for the request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TbReply {
+    /// The clean tinyboot frames, in arrival order.
     pub frames: Vec<TbFrame>,
+    /// See [`Reply::outcome`].
     pub outcome: Outcome,
+    /// See [`Reply::tick`].
     pub tick: u32,
+    /// Received bytes that formed no clean tinyboot frame.
     pub garble: u16,
+    /// See [`Reply::trailing`].
     pub trailing: bool,
+    /// See [`Reply::laps`].
     pub laps: u16,
 }
 
+/// A servo's answer to PING.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Ping {
+    /// The model number.
     pub model: u16,
+    /// The packed firmware version (`osc_servo_abi::version::unpack_version`
+    /// splits it).
     pub fw: u16,
+    /// The servo's ALERT flag (see [`Status::alert`]).
     pub alert: bool,
 }
 
-/// A GREAD chain digest. Chain-level trouble is data, not `Err`: a silent
-/// slot truncates `statuses` and names itself, `predecessor-silent` arrives
-/// as a per-slot result.
+/// The replies to a group read (protocol sec 5). A silent servo is not an
+/// `Err`. The servo after it answers with the result `PredecessorSilent`,
+/// and that status still carries its data. When the chain ends early,
+/// `timeout_slot` names the missing slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chain {
+    /// The statuses in list order, up to the end of the chain.
     pub statuses: Vec<Status>,
     /// The slot that produced nothing, when the chain timed out.
     pub timeout_slot: Option<u8>,
 }
 
-/// Client-side watchdog on pipe delivery: catches a dead adapter, carries
-/// no protocol meaning (the engine owns every protocol window), so it sits
-/// orders of magnitude above them.
+/// The default guard: how long a call waits for the pipe to deliver bytes
+/// before it answers [`PipeError::Stalled`]. The guard catches a dead
+/// adapter. The adapter times every reply window itself, and the guard is
+/// far longer than any of them.
 pub const DEFAULT_GUARD: Duration = Duration::from_secs(2);
 
 /// How far a call with its own reply window holds the guard past that
 /// window: the DONE still has to cross USB once the window closes.
 const WINDOW_MARGIN: Duration = Duration::from_secs(1);
 
+/// An async client of one adapter over the pipe `P`.
+///
+/// A call sends one request and reads the adapter's records up to the
+/// request's result, so one request is in flight at a time. A future
+/// dropped after its send leaves the records of its request queued. The
+/// next call reads them off first, so the session stays in step.
+///
+/// Some errors lose the session: [`LinkError::Desync`], a
+/// [`LinkError::Malformed`] record and [`LinkError::Rejected`] with the code
+/// `Framing`. The caller then opens a new pipe, which opens a new session
+/// (adapter-protocol sec 2), and connects again. A [`PipeError::Io`] for an
+/// adapter that is gone needs the same. After any other error the session
+/// is still in step.
 pub struct Client<P: Pipe> {
     pub(crate) pipe: P,
     pub(crate) session: Session,
@@ -163,9 +217,10 @@ pub struct Client<P: Pipe> {
     versions: BTreeMap<u8, u16>,
 }
 
-/// Whether a servo of packed version `fw` has the protocol blocks where
-/// `osc_servo_abi::table` puts them: the same major and,
-/// while the major is 0, the exact minor; past 0 a later minor only adds.
+/// Whether a servo of packed firmware version `fw` has its protocol blocks
+/// where `osc_servo_abi::table` puts them. The major must match. While the
+/// major is 0, the minor must match too. Past 0, a later minor only adds, so
+/// it matches as well.
 pub fn layout_matches(fw: u16) -> bool {
     let (major, minor, _) = unpack_version(fw);
     major == table::LAYOUT_MAJOR
@@ -173,11 +228,12 @@ pub fn layout_matches(fw: u16) -> bool {
 }
 
 impl<P: Pipe> Client<P> {
-    /// The session's first request is GET_INFO (adapter-protocol sec 2); its
-    /// INFO carries the protocol version and the tick rate results are
-    /// counted in. An adapter of another version is refused as
-    /// [`LinkError::Version`] with both numbers, and nothing but the
-    /// GET_INFO is sent to it (adapter-protocol sec 4).
+    /// Connects over `pipe`, which has opened a new session ([`Pipe`]), and
+    /// reads the adapter's INFO. GET_INFO is the session's first request
+    /// (adapter-protocol sec 2). Its INFO carries the protocol version and
+    /// the tick rate of every result. An adapter of another version is
+    /// refused as [`LinkError::Version`] with both numbers, and nothing but
+    /// the GET_INFO is sent to it (adapter-protocol sec 4).
     pub async fn connect(pipe: P) -> Result<Self, Error> {
         let mut c = Self::before_info(pipe);
         let result = c.request_done(&Request::GetInfo).await?;
@@ -216,44 +272,55 @@ impl<P: Pipe> Client<P> {
         }
     }
 
+    /// The adapter's INFO from [`Self::connect`], with the bus mode and rate
+    /// as this client last set them.
     pub fn info(&self) -> AdapterInfo {
         self.info
     }
 
-    /// Reach the transport (the fake backend's sim hooks live there).
+    /// The pipe, for calls of its own (the fake adapter's simulator
+    /// controls, for example).
     pub fn pipe_mut(&mut self) -> &mut P {
         &mut self.pipe
     }
 
+    /// Sets the guard, which is how long a call waits for the pipe to deliver
+    /// bytes before it answers [`PipeError::Stalled`]. The default is
+    /// [`DEFAULT_GUARD`]. A call with a reply window of its own waits at
+    /// least that window plus 1 s.
     pub fn set_guard(&mut self, guard: Duration) {
         self.guard = guard;
     }
 
+    /// The guard in force.
     pub fn guard(&self) -> Duration {
         self.guard
     }
 
-    /// Send a unicast READ or WRITE once more when it draws no reply: a
-    /// frame the servo dropped draws none, and the host's timeout and retry
-    /// close the loop (protocol sec 4.3). Off until a caller turns it on.
-    /// Only those two instructions go again: each leaves the table as one
-    /// receipt does. MGMT, PING, the TEL carrier, group and broadcast
-    /// instructions never do, nor a write over `id` or `baud_rate_idx`.
+    /// Sets whether a unicast READ or WRITE that draws no reply is sent once
+    /// more. A frame the servo dropped draws no reply, and protocol sec 4.3
+    /// leaves the retry to the host. Off until a caller turns it on. Only
+    /// those two instructions go again, because a second receipt leaves the
+    /// table as one does. MGMT, PING, the telemetry burst, group and
+    /// broadcast instructions never go again, and neither does a WRITE over
+    /// `id` or `baud_rate_idx`.
     pub fn set_resend(&mut self, on: bool) {
         self.resend = on;
     }
 
-    /// The instructions sent once more since the last take.
+    /// Returns the count of instructions sent once more since the last call,
+    /// and sets it to 0.
     pub fn take_resent(&mut self) -> u32 {
         std::mem::take(&mut self.resent)
     }
 
-    /// Give the transport back (to close a pipe that closes by value).
+    /// Gives the pipe back, to close a pipe that closes by value.
     pub fn into_pipe(self) -> P {
         self.pipe
     }
 
-    /// Convert a terminal tick count (a span, not an instant) to wall time.
+    /// Converts a span of adapter ticks, the difference of two `tick`
+    /// values, to time.
     pub fn ticks(&self, span: u32) -> Duration {
         Duration::from_nanos(span as u64 * 1_000 / self.info.ticks_per_us as u64)
     }
@@ -393,6 +460,12 @@ impl<P: Pipe> Client<P> {
         Ok((statuses, x))
     }
 
+    /// Sends one instruction of the OSC protocol to `id` and collects what it
+    /// owes (adapter-protocol sec 7.1): no reply, one status, a chain or the
+    /// replies to a collect. The adapter sizes the reply window. A timeout
+    /// and a non-OK result are in the [`Reply`], not an `Err`. A unicast
+    /// timeout makes the client forget the version it noted for `id`
+    /// ([`Self::check_layout`]).
     pub async fn exchange(&mut self, id: Id, inst: Inst, payload: &[u8]) -> Result<Reply, Error> {
         let req = Request::OscExchange {
             id: id.as_byte(),
@@ -413,11 +486,12 @@ impl<P: Pipe> Client<P> {
         })
     }
 
-    /// OSC_STREAM (TEL burst carrier): submit `inst`, then keep
-    /// collecting until the LAST-flagged frame or until `window` - the
-    /// whole-burst allowance the adapter enforces - expires (the reply then
-    /// carries `Outcome::Timeout`). The pipe guard stretches past `window`
-    /// for this call, so a burst that goes quiet mid-stream is waited out.
+    /// Sends an instruction that arms a telemetry burst (protocol sec 4.4)
+    /// and collects the burst (adapter-protocol sec 7.2). Collection stops at
+    /// the frame marked LAST, or when `window` ends, and the reply then
+    /// carries `Outcome::Timeout`. No byte received extends `window`. The
+    /// call waits for the pipe at least `window` plus 1 s, whatever the
+    /// guard, so a burst that goes quiet is waited out.
     pub async fn exchange_stream(
         &mut self,
         id: Id,
@@ -450,10 +524,10 @@ impl<P: Pipe> Client<P> {
         })
     }
 
-    /// A TEL burst armed by a WRITE of `bytes` at `addr` (protocol sec
-    /// 4.4): the WRITE to `id` carries the burst, collected as
-    /// [`Self::exchange_stream`] collects it. A WRITE longer than a frame
-    /// carries is [`Invalid::TooLong`], and nothing is sent.
+    /// Arms a telemetry burst with a WRITE of `bytes` at `addr` on `id`
+    /// (protocol sec 4.4) and collects it as [`Self::exchange_stream`] does.
+    /// A WRITE longer than a frame carries is [`Invalid::TooLong`], and
+    /// nothing is sent.
     pub async fn stream_write(
         &mut self,
         id: Id,
@@ -467,8 +541,8 @@ impl<P: Pipe> Client<P> {
         self.exchange_stream(id, inst, &p[..n], window).await
     }
 
-    /// Quiet bus time (the pacing primitive): wall time on hardware,
-    /// sim time on the fake adapter.
+    /// Waits `d` with nothing sent ([`Pipe::pause`]). The wait is wall time
+    /// on hardware and simulator time on the fake adapter.
     pub async fn pause(&mut self, d: Duration) {
         self.pipe.pause(d).await;
     }
@@ -495,6 +569,8 @@ impl<P: Pipe> Client<P> {
         }
     }
 
+    /// Sends PING to `id` and returns its model and firmware version. The
+    /// client notes the version for [`Self::check_layout`].
     pub async fn ping(&mut self, id: Id) -> Result<Ping, Error> {
         let inst = Inst::instruction(Opcode::Ping, 0);
         let status = Self::sole_ok(id, self.exchange(id, inst, &[]).await?)?;
@@ -517,17 +593,19 @@ impl<P: Pipe> Client<P> {
         }
     }
 
-    /// Forget every id's version: after a discover any id may be another
-    /// servo.
+    /// Forgets the firmware version noted for every id. After a discover,
+    /// any id may be another servo.
     pub fn forget_versions(&mut self) {
         self.versions.clear();
     }
 
-    /// Stand a protocol block call (status, counters,
-    /// the bus settings) behind the servo's layout: the version noted this
-    /// session, or one PING where there is none. A servo of another layout
-    /// gets [`Error::Layout`] and nothing more is sent: its blocks lie
-    /// elsewhere, and only the firmware update reaches it.
+    /// Checks that `id` runs firmware of this crate's table layout
+    /// ([`layout_matches`]) before a call that reads or writes a protocol
+    /// block (status, counters, bus settings). The check uses the version
+    /// noted this session. Where there is none, it sends one PING. A servo of
+    /// another layout answers [`Error::Layout`], and nothing more is sent to
+    /// it. Its blocks are at other addresses, and only a firmware update
+    /// reaches it.
     pub async fn check_layout(&mut self, id: Id) -> Result<(), Error> {
         let fw = match self.versions.get(&id.as_byte()) {
             Some(&fw) => fw,
@@ -540,6 +618,9 @@ impl<P: Pipe> Client<P> {
         }
     }
 
+    /// Reads `count` bytes at `addr` from the servo `id`. The bytes are the
+    /// status payload as the servo sent it, and the client does not check
+    /// their number against `count` ([`Self::read_span`] does).
     pub async fn read(&mut self, id: Id, addr: u16, count: u16) -> Result<Vec<u8>, Error> {
         let mut p = [0u8; 8];
         let n = build::read(&mut p, addr, count).map_err(invalid)?;
@@ -558,7 +639,9 @@ impl<P: Pipe> Client<P> {
         self.exchange(id, inst, payload).await
     }
 
-    /// Read `[lo, hi)` in as many status-frame-sized READs as it takes.
+    /// Reads the bytes `[lo, hi)` from `id` in as many READs as the frame
+    /// size needs. A READ that returns fewer bytes than it asked for is
+    /// [`Error::UnexpectedReply`].
     pub async fn read_span(&mut self, id: Id, lo: u16, hi: u16) -> Result<Vec<u8>, Error> {
         const CHUNK: u16 = MAX_PAYLOAD as u16;
         let mut out = Vec::with_capacity(hi.saturating_sub(lo) as usize);
@@ -577,8 +660,9 @@ impl<P: Pipe> Client<P> {
         Ok(out)
     }
 
-    /// Single-target PROFILE read (protocol sec 4.2): the payload names a slot the
-    /// target pre-configured; the reply streams its gathered spans.
+    /// Reads the profile slot `slot` from `id` (protocol sec 4.2). The reply
+    /// carries the spans the servo was set up to gather for that slot, back
+    /// to back.
     pub async fn read_profile(&mut self, id: Id, slot: u8) -> Result<Vec<u8>, Error> {
         let mut p = [0u8; 1];
         let n = build::read_profile(&mut p, slot).map_err(invalid)?;
@@ -587,11 +671,16 @@ impl<P: Pipe> Client<P> {
         Ok(status.payload)
     }
 
+    /// Writes `data` at `addr` on the servo `id` and waits for its OK.
+    /// Resend ([`Self::set_resend`]) never repeats a WRITE over `id` or
+    /// `baud_rate_idx`, because the servo moves after its reply, and a lost
+    /// reply can hide a move it made.
     pub async fn write(&mut self, id: Id, addr: u16, data: &[u8]) -> Result<(), Error> {
         self.write_flags(id, addr, data, 0).await
     }
 
-    /// HOLD-staged write: applied by the next COMMIT.
+    /// Writes `data` at `addr` on `id` with HOLD. The servo stages it and
+    /// applies it at the next COMMIT ([`Self::commit`]).
     pub async fn write_hold(&mut self, id: Id, addr: u16, data: &[u8]) -> Result<(), Error> {
         self.write_flags(id, addr, data, Inst::FLAG_HOLD).await
     }
@@ -619,7 +708,8 @@ impl<P: Pipe> Client<P> {
         Ok(())
     }
 
-    /// Fire-and-forget write: completes at wire-TX end, no status owed.
+    /// Writes with NOREPLY. No status is owed, and the call returns once the
+    /// frame has left the wire. A refusal by the servo is not reported.
     pub async fn write_noreply(&mut self, id: Id, addr: u16, data: &[u8]) -> Result<(), Error> {
         let mut p = vec![0u8; data.len() + 4];
         let n = build::write(&mut p, addr, data).map_err(invalid)?;
@@ -628,6 +718,8 @@ impl<P: Pipe> Client<P> {
         Ok(())
     }
 
+    /// Reads `count` bytes at `addr` from each servo of `ids` in one group
+    /// read (GREAD, protocol sec 5). The servos answer in list order.
     pub async fn gread(&mut self, ids: &[Id], addr: u16, count: u16) -> Result<Chain, Error> {
         let mut p = vec![0u8; ids.len() + 8];
         let n = build::gread_uniform(&mut p, addr, count, ids).map_err(invalid)?;
@@ -636,8 +728,8 @@ impl<P: Pipe> Client<P> {
         Ok(chain_digest(reply))
     }
 
-    /// Uniform profile-slot GREAD (protocol sec 4.2): each target streams the span
-    /// list it pre-configured for `slot`.
+    /// Reads the profile slot `slot` from each servo of `ids` in one group
+    /// read (protocol sec 4.2).
     pub async fn gread_profile(&mut self, ids: &[Id], slot: u8) -> Result<Chain, Error> {
         let mut p = vec![0u8; ids.len() + 4];
         let n = build::gread_profile_uniform(&mut p, slot, ids).map_err(invalid)?;
@@ -646,10 +738,12 @@ impl<P: Pipe> Client<P> {
         Ok(chain_digest(reply))
     }
 
-    /// Uniform GWRITE (silent unless a slice is missing - completes at TX
-    /// end). `count` is the per-target data width; every pair must match it.
-    /// The wire carries it in one byte: a `count` past 255 is
-    /// [`Invalid::OutOfRange`] and not sent.
+    /// Writes `count` bytes at `addr` on each servo of `pairs` in one uniform
+    /// group write (GWRITE). Each slice is `count` bytes wide, or the call is
+    /// [`Invalid::Mismatch`]. A GWRITE draws no reply. The call returns once
+    /// the frame has left the wire, and a refusal by a servo is not
+    /// reported. The wire carries `count` in one byte, so a `count` past 255
+    /// is [`Invalid::OutOfRange`]. A refused call sends nothing.
     pub async fn gwrite(
         &mut self,
         addr: u16,
@@ -659,7 +753,7 @@ impl<P: Pipe> Client<P> {
         self.gwrite_flags(addr, count, pairs, 0).await
     }
 
-    /// HOLD-staged uniform GWRITE: the fleet applies on the next COMMIT.
+    /// [`Self::gwrite`] with HOLD. The servos apply it at the next COMMIT.
     pub async fn gwrite_hold(
         &mut self,
         addr: u16,
@@ -688,29 +782,32 @@ impl<P: Pipe> Client<P> {
         Ok(())
     }
 
-    /// Broadcast COMMIT: applies every held write in the same instant.
+    /// Broadcasts COMMIT. Every servo applies its held writes in the same
+    /// instant. No reply is owed.
     pub async fn commit(&mut self) -> Result<(), Error> {
         let inst = Inst::instruction(Opcode::Commit, 0);
         self.exchange(Id::BROADCAST, inst, &[]).await?;
         Ok(())
     }
 
-    /// Rescue pulse; the bus controller's UART lands at 0.5M with the rescued
-    /// fleet.
+    /// Sends the rescue pulse (protocol sec 8.1, adapter-protocol sec 7.4).
+    /// Every servo that sees it moves to 500000 bit/s, and the adapter moves
+    /// the bus to that rate in the same request.
     pub async fn rescue(&mut self) -> Result<(), Error> {
         self.run_exchange(&Request::OscRescue, self.guard).await?;
         self.info.bps = BaudRate::RESCUE.as_hz();
         Ok(())
     }
 
-    /// The bus controller's UART rate only (SET_BUS in osc mode); servo-first
-    /// ordering is [`Self::set_baud`]'s job.
+    /// Sets the adapter's bus rate in osc mode and changes no servo.
+    /// [`Self::set_baud`] moves the servos first and the bus after them.
     pub async fn bus_baud(&mut self, rate: BaudRate) -> Result<(), Error> {
         self.set_bus(BusMode::Osc, rate.as_hz()).await
     }
 
-    /// SET_BUS (adapter-protocol sec 6): the bus mode and the adapter's
-    /// rate, together.
+    /// Sets the bus mode and the adapter's rate together (SET_BUS,
+    /// adapter-protocol sec 6). A rate the mode does not list is refused as
+    /// `LinkError::Rejected(BadRate)`.
     pub async fn set_bus(&mut self, mode: BusMode, bps: u32) -> Result<(), Error> {
         let result = self.request_done(&Request::SetBus { mode, bps }).await?;
         match BusState::parse(&result) {
@@ -725,12 +822,15 @@ impl<P: Pipe> Client<P> {
         }
     }
 
-    /// One tinyboot frame, sent with no break (adapter-protocol sec 8).
-    /// `expect` carries the whole reply allowance in microseconds, at least
-    /// 1 for a reply; the pipe guard stretches past it for this call. `addr`
-    /// is 24 bits on the wire; a wider one or a window of 0 for a reply is
-    /// [`Invalid::OutOfRange`], never truncated, and a frame whose record
-    /// passes INFO `max_request` is [`Invalid::TooLong`]. Neither is sent.
+    /// Sends one tinyboot frame with no break (adapter-protocol sec 8) and
+    /// collects the replies `expect` names. The bus is in tinyboot mode
+    /// ([`Self::set_bus`]). `expect` carries the whole reply window in
+    /// microseconds, at least 1 when a reply is owed, and the call waits for
+    /// the pipe at least that window plus 1 s. `addr` is 24 bits on the
+    /// wire. A wider one, or a window of 0 when a reply is owed, is
+    /// [`Invalid::OutOfRange`] and is never truncated. A frame whose record
+    /// passes INFO `max_request` is [`Invalid::TooLong`]. A refused call
+    /// sends nothing.
     pub async fn tb_exchange(
         &mut self,
         expect: Expect,
@@ -763,28 +863,35 @@ impl<P: Pipe> Client<P> {
         })
     }
 
-    /// The adapter's copy of the fleet's RESPONSE_DEADLINE register.
+    /// Sets the adapter's response deadline in microseconds, from which it
+    /// sizes every reply window (adapter-protocol sec 7.5). It matches the
+    /// servos' RESPONSE_DEADLINE register but changes no servo
+    /// ([`Self::sync_response_deadline`] sets both). The value persists
+    /// across sessions.
     pub async fn set_response_deadline(&mut self, us: u16) -> Result<(), Error> {
         self.request_empty(&Request::OscDeadline { us }).await
     }
 
-    /// Drive both DUT power rails (absolute state); returns the rails'
-    /// `(3V3, 5V)` state after the change.
+    /// Drives both target power rails of an adapter that has them
+    /// (adapter-protocol sec 5.2) and returns their `(3V3, 5V)` state after
+    /// the change. A rail the adapter's board does not have reads `false`.
     pub async fn set_rails(&mut self, v3v3: bool, v5: bool) -> Result<(bool, bool), Error> {
         self.rails_op(v3v3 as u8 | (v5 as u8) << 1, 0b11).await
     }
 
-    /// Drive the 3V3 rail, 5V untouched.
+    /// Drives the 3V3 rail and leaves 5V as it is. Returns as
+    /// [`Self::set_rails`] does.
     pub async fn set_rail_3v3(&mut self, on: bool) -> Result<(bool, bool), Error> {
         self.rails_op(on as u8, 0b01).await
     }
 
-    /// Drive the 5V rail, 3V3 untouched.
+    /// Drives the 5V rail and leaves 3V3 as it is. Returns as
+    /// [`Self::set_rails`] does.
     pub async fn set_rail_5v(&mut self, on: bool) -> Result<(bool, bool), Error> {
         self.rails_op((on as u8) << 1, 0b10).await
     }
 
-    /// Read the rails without driving them.
+    /// Reads the rails' `(3V3, 5V)` state without driving them.
     pub async fn rails(&mut self) -> Result<(bool, bool), Error> {
         self.rails_op(0, 0).await
     }
@@ -795,8 +902,10 @@ impl<P: Pipe> Client<P> {
         Ok((rails.v3v3(), rails.v5()))
     }
 
-    /// Hand the adapter to its resident bootloader; the DONE is the last
-    /// record this session delivers.
+    /// Hands the adapter to its resident loader, which replaces the
+    /// adapter's own firmware (adapter-protocol sec 5.3). The session ends
+    /// with it. The adapter answers no later request, and it comes back on
+    /// the carrier as its loader.
     pub async fn enter_bootloader(&mut self) -> Result<(), Error> {
         self.request_empty(&Request::AdapterIap).await
     }
@@ -808,7 +917,7 @@ impl<P: Pipe> Client<P> {
     }
 }
 
-/// Hands an adapter of any protocol version to its resident bootloader and
+/// Hands an adapter of any protocol version to its resident loader and
 /// returns that version. Only the stable core is used: GET_INFO, of whose
 /// INFO only the version byte is read, then ADAPTER_IAP (adapter-protocol
 /// sec 4). No feature bit is checked first, since their positions are not

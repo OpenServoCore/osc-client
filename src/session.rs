@@ -23,7 +23,9 @@ const OWN_MAX_RESPONSE: usize = 2 + u16::MAX as usize;
 /// DONE must echo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tag {
+    /// The seq of the request.
     pub seq: u16,
+    /// The request kind.
     pub kind: u8,
 }
 
@@ -32,11 +34,39 @@ pub struct Tag {
 /// (adapter-protocol sec 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Record {
-    Frame { seq: u16, slot: u8, bytes: Vec<u8> },
-    Done { seq: u16, kind: u8, result: Vec<u8> },
-    Error { seq: u16, kind: u8, code: ErrorCode },
+    /// A FRAME: one clean frame received from the bus.
+    Frame {
+        /// The seq of the request it belongs to.
+        seq: u16,
+        /// The position of the reply (adapter-protocol sec 3.3).
+        slot: u8,
+        /// The frame, without its framing and CRC.
+        bytes: Vec<u8>,
+    },
+    /// A DONE: the request ended with this result.
+    Done {
+        /// The seq of the request.
+        seq: u16,
+        /// The request kind, echoed.
+        kind: u8,
+        /// The result of the request.
+        result: Vec<u8>,
+    },
+    /// An ERROR: the adapter refused the request and sent nothing on the
+    /// bus.
+    Error {
+        /// The seq of the request, or `0xFFFF` for a framing breach.
+        seq: u16,
+        /// The request kind, echoed.
+        kind: u8,
+        /// Why the adapter refused it.
+        code: ErrorCode,
+    },
 }
 
+/// The record codec of one adapter session, with no I/O. It encodes requests
+/// under fresh seq numbers and reassembles response records from the bytes a
+/// pipe delivers. [`crate::Client`] runs one over its pipe.
 pub struct Session {
     rx: Vec<u8>,
     next_seq: u16,
@@ -50,6 +80,7 @@ impl Default for Session {
 }
 
 impl Session {
+    /// A codec for a new session, whose first request goes out on seq 0.
     pub fn new() -> Self {
         Self {
             rx: Vec::new(),
@@ -58,7 +89,7 @@ impl Session {
         }
     }
 
-    /// Append `req` as one record onto `out`, under a fresh seq.
+    /// Appends `req` as one record to `out`, under a fresh seq.
     ///
     /// # Errors
     ///
@@ -88,17 +119,21 @@ impl Session {
         self.max_response = usize::from(max);
     }
 
-    /// Feed a delivered chunk into the reassembly buffer.
+    /// Adds a chunk the pipe delivered to the bytes not yet read.
     pub fn on_bytes(&mut self, chunk: &[u8]) {
         self.rx.extend_from_slice(chunk);
     }
 
-    /// Pop the next complete response record, if one has fully arrived.
+    /// Takes the next response record off the bytes delivered, or `None`
+    /// until one has arrived whole. A response kind the crate does not know
+    /// is skipped.
     ///
     /// # Errors
     ///
     /// [`LinkError::Malformed`] for a `len` below 3 or past `max_response`,
     /// a request kind, or a FRAME, DONE or ERROR shorter than its layout.
+    /// The bytes stay where they are, so every later call fails the same way
+    /// (adapter-protocol sec 3.5).
     pub fn next_record(&mut self) -> Result<Option<Record>, LinkError> {
         loop {
             let Some((rec, used)) =

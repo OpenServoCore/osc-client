@@ -38,6 +38,7 @@ const IN_DEPTH: usize = 128;
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(js_name = USBDevice, typescript_type = "USBDevice")]
+    /// A WebUSB `USBDevice`, as the browser gives it out.
     #[derive(Clone)]
     pub type UsbDevice;
     #[wasm_bindgen(js_namespace = ["navigator", "usb"], js_name = requestDevice, catch)]
@@ -124,12 +125,16 @@ pub async fn request_device() -> Result<UsbDevice, PipeError> {
 /// worker, so the worker finds its own object for the same device by these.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceKey {
+    /// The USB vendor ID.
     pub vendor_id: u16,
+    /// The USB product ID.
     pub product_id: u16,
+    /// The USB serial number, when the device has one.
     pub serial: Option<String>,
 }
 
 impl DeviceKey {
+    /// The key of `device`.
     pub fn of(device: &UsbDevice) -> Self {
         DeviceKey {
             vendor_id: device.vendor_id(),
@@ -185,6 +190,9 @@ async fn open_session(device: &UsbDevice) -> Result<(), PipeError> {
     }
 }
 
+/// A [`Pipe`] to one adapter over WebUSB, from a page or a worker. Opening
+/// one opens a new session (adapter-protocol sec 11.3), which drops whatever
+/// an earlier client left queued.
 pub struct WebUsbPipe {
     device: UsbDevice,
     // A pipe dropped unclosed leaves its transfers to the device's close,
@@ -215,6 +223,8 @@ impl WebUsbPipe {
         &self.device
     }
 
+    /// Closes the device, then waits for every IN transfer still queued to
+    /// settle.
     pub async fn close(mut self) -> Result<(), PipeError> {
         close_device(&self.device).await?;
         // close() rejects every transfer still scheduled with an AbortError;

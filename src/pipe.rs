@@ -31,25 +31,30 @@ pub(crate) const OLD_ADAPTER: &str =
 /// - reports the adapter's reset or departure as an error and does not go
 ///   silent (property 6).
 pub trait Pipe {
-    /// Deliver bytes in order, whole.
+    /// Delivers `bytes` to the adapter in order and whole.
     fn send(&mut self, bytes: &[u8]) -> impl Future<Output = Result<(), PipeError>>;
     /// The next delivered chunk (never empty). Pends until bytes arrive.
     fn recv(&mut self) -> impl Future<Output = Result<Vec<u8>, PipeError>>;
-    /// Let `d` of BUS time pass with the wire quiet - the pacing
-    /// primitive (post-garble settles). Wall time by default; the fake
-    /// adapter overrides with sim time so servo-side horizons really elapse.
+    /// Lets `d` of bus time pass with nothing sent, for a caller that paces
+    /// the bus (to let the servos settle after garble, for example). The
+    /// default waits wall time. The fake adapter waits simulator time, so
+    /// that the time passes for the simulated servos too.
     fn pause(&mut self, d: Duration) -> impl Future<Output = ()> {
         futures_timer::Delay::new(d)
     }
 }
 
+/// Why a pipe failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PipeError {
-    /// Transport failure (USB error, device gone).
+    /// The carrier failed: a USB error, or the device is gone. The text
+    /// comes from the backend.
     Io(String),
-    /// The pipe produced nothing within the client's guard window - a dead
-    /// or wedged adapter, not a protocol timeout (the engine owns those).
+    /// The pipe delivered nothing within the client's guard
+    /// ([`crate::Client::set_guard`]). The adapter is dead or hung. A reply
+    /// that does not come in time is the adapter's to report, as
+    /// [`crate::Error::Timeout`].
     Stalled,
 }
 
