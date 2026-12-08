@@ -84,6 +84,17 @@ impl<P: Pipe> Client<P> {
         block_on(self.0.exchange_stream(id, inst, payload, window))
     }
 
+    /// See [`crate::Client::stream_write`].
+    pub fn stream_write(
+        &mut self,
+        id: Id,
+        addr: u16,
+        bytes: &[u8],
+        window: Duration,
+    ) -> Result<StreamReply, Error> {
+        block_on(self.0.stream_write(id, addr, bytes, window))
+    }
+
     /// Quiet bus time: wall time on hardware, sim time on
     /// the fake adapter.
     pub fn pause(&mut self, d: Duration) {
