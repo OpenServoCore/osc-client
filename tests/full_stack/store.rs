@@ -383,7 +383,7 @@ fn lut_write_goes_live_and_reads_unsaved() {
         }
     );
 
-    c.write_pos_lut(id, &d, &points).expect("write");
+    c.pos_lut_write(id, &d, &points).expect("write");
     let lut = c.pos_lut(id, &d).expect("read");
     assert_eq!(lut.state, pos_lut::state::LIVE);
     assert_eq!(lut.points, points);
@@ -398,7 +398,7 @@ fn lut_write_goes_live_and_reads_unsaved() {
     assert!(!unsaved(&mut c, id));
 
     // an all-zero table lands IDENTITY
-    c.clear_pos_lut(id, &d).expect("clear");
+    c.pos_lut_clear(id, &d).expect("clear");
     let lut = c.pos_lut(id, &d).expect("read");
     assert_eq!(
         (lut.state, lut.points),
@@ -416,7 +416,7 @@ fn lut_write_reports_the_servos_rejects_and_refuses_under_torque() {
     let mut ends = good;
     ends[14] = 1;
     assert_eq!(
-        c.write_pos_lut(id, &d, &ends),
+        c.pos_lut_write(id, &d, &ends),
         Err(Error::Lut(LutError::RejectEnds))
     );
     assert_eq!(
@@ -426,7 +426,7 @@ fn lut_write_reports_the_servos_rejects_and_refuses_under_torque() {
     let mut shape = good;
     shape[100] = shape[99] - 16;
     assert_eq!(
-        c.write_pos_lut(id, &d, &shape),
+        c.pos_lut_write(id, &d, &shape),
         Err(Error::Lut(LutError::RejectShape))
     );
     assert_eq!(
@@ -436,7 +436,7 @@ fn lut_write_reports_the_servos_rejects_and_refuses_under_torque() {
     // the rejected array is still there, and readable
     assert_eq!(c.pos_lut(id, &d).expect("read").points, shape);
 
-    c.write_pos_lut(id, &d, &good).expect("write");
+    c.pos_lut_write(id, &d, &good).expect("write");
     assert_eq!(
         c.pos_lut_state(id, &d).expect("state"),
         pos_lut::state::LIVE
@@ -447,7 +447,7 @@ fn lut_write_reports_the_servos_rejects_and_refuses_under_torque() {
     write_field(&mut c, id, &d, "torque_enable", Value::Bool(true));
     c.pipe_mut().take_frames();
     assert_eq!(
-        c.write_pos_lut(id, &d, &ends),
+        c.pos_lut_write(id, &d, &ends),
         Err(Error::Lut(LutError::TorqueOn))
     );
     let frames = c.pipe_mut().take_frames();
@@ -460,9 +460,9 @@ fn lut_write_reports_the_servos_rejects_and_refuses_under_torque() {
         "one instruction on the wire"
     );
     assert_eq!(servo_lut(&mut c), (pos_lut::state::LIVE, good));
-    assert_eq!(c.clear_pos_lut(id, &d), Err(Error::Lut(LutError::TorqueOn)));
+    assert_eq!(c.pos_lut_clear(id, &d), Err(Error::Lut(LutError::TorqueOn)));
     write_field(&mut c, id, &d, "torque_enable", Value::Bool(false));
-    c.clear_pos_lut(id, &d).expect("clear");
+    c.pos_lut_clear(id, &d).expect("clear");
     assert_eq!(
         servo_lut(&mut c),
         (pos_lut::state::IDENTITY, [0; INTERVALS])
@@ -476,25 +476,25 @@ fn lut_write_reports_the_servos_rejects_and_refuses_under_torque() {
 fn lut_recommit_judges_the_live_table_against_the_new_stops() {
     let (d, mut c, id) = mg90_servo();
     let points = mg90_a();
-    c.write_pos_lut(id, &d, &points).expect("write");
+    c.pos_lut_write(id, &d, &points).expect("write");
 
     // the stops move inside the insets: the table still fits
     write_field(&mut c, id, &d, "raw_min", Value::Uint(232));
-    assert_eq!(c.recommit_pos_lut(id, &d), Ok(pos_lut::state::LIVE));
+    assert_eq!(c.pos_lut_recommit(id, &d), Ok(pos_lut::state::LIVE));
     assert_eq!(servo_lut(&mut c), (pos_lut::state::LIVE, points));
 
     // a stop into the corrected span: a nonzero point lands in the low
     // inset, the kernel runs the identity, and the array stays for a
     // rebuild to overwrite
     write_field(&mut c, id, &d, "raw_min", Value::Uint(600));
-    assert_eq!(c.recommit_pos_lut(id, &d), Ok(pos_lut::state::REJECT_ENDS));
+    assert_eq!(c.pos_lut_recommit(id, &d), Ok(pos_lut::state::REJECT_ENDS));
     assert_eq!(servo_lut(&mut c).0, pos_lut::state::REJECT_ENDS);
     assert_eq!(c.pos_lut(id, &d).expect("read").points, points);
 
     // torque on: refused before the wire, the state stands
     write_field(&mut c, id, &d, "torque_enable", Value::Bool(true));
     assert_eq!(
-        c.recommit_pos_lut(id, &d),
+        c.pos_lut_recommit(id, &d),
         Err(Error::Lut(LutError::TorqueOn))
     );
     assert_eq!(servo_lut(&mut c).0, pos_lut::state::REJECT_ENDS);

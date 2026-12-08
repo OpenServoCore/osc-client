@@ -127,30 +127,191 @@ async fn probe_settled<P: Pipe>(
     Ok(verdict)
 }
 
-/// The protocol sec 8.2 prefix walk: O(bits x N) probes plus two confirm
-/// probes per servo. A full-depth collision verdict is retried (slot draws
-/// re-roll per probe); a leaf that never resolves is skipped rather than
-/// failing the walk.
-pub async fn discover<P: Pipe>(c: &mut Client<P>) -> Result<Vec<Found>, Error> {
-    // Roster-stability contract: two consecutive walks must agree. A walk
-    // can only UNDERCOUNT (a parked fleet reads as silence; phantoms die at
-    // the confirm probes), and the mute occasionally swallows subtrees
-    // mid-walk (fleet-measured ~1 walk in 6) - agreement across walks is
-    // what makes the roster trustworthy. The cap bounds a hostile bus; the
-    // last walk returns regardless, and a caller who suspects more nodes
-    // re-runs.
-    const WALKS_CAP: usize = 5;
-    c.forget_versions();
-    let mut prev = walk(c).await?;
-    for _ in 1..WALKS_CAP {
-        c.pause(4 * PROBE_SETTLE).await;
-        let next = walk(c).await?;
-        if next == prev {
-            return Ok(next);
-        }
-        prev = next;
+/// Per-servo trim trace from a CAL run: `trims[k]` is the applied total
+/// after train k+1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalTrace {
+    pub id: Id,
+    pub trims: Vec<i8>,
+}
+
+impl CalTrace {
+    /// Converged = the last two trains agreed (protocol sec 8.3: a train
+    /// that moves nothing has nothing left to move).
+    pub fn converged(&self) -> bool {
+        matches!(self.trims.as_slice(), [.., a, b] if a == b)
     }
-    Ok(prev)
+}
+
+impl<P: Pipe> Client<P> {
+    /// The protocol sec 8.2 prefix walk: O(bits x N) probes plus two confirm
+    /// probes per servo. A full-depth collision verdict is retried (slot draws
+    /// re-roll per probe); a leaf that never resolves is skipped rather than
+    /// failing the walk.
+    pub async fn discover(&mut self) -> Result<Vec<Found>, Error> {
+        // Roster-stability contract: two consecutive walks must agree. A walk
+        // can only UNDERCOUNT (a parked fleet reads as silence; phantoms die at
+        // the confirm probes), and the mute occasionally swallows subtrees
+        // mid-walk (fleet-measured ~1 walk in 6) - agreement across walks is
+        // what makes the roster trustworthy. The cap bounds a hostile bus; the
+        // last walk returns regardless, and a caller who suspects more nodes
+        // re-runs.
+        const WALKS_CAP: usize = 5;
+        self.forget_versions();
+        let mut prev = walk(self).await?;
+        for _ in 1..WALKS_CAP {
+            self.pause(4 * PROBE_SETTLE).await;
+            let next = walk(self).await?;
+            if next == prev {
+                return Ok(next);
+            }
+            prev = next;
+        }
+        Ok(prev)
+    }
+
+    /// Whether anything answers a root ENUM probe at the current rate - a
+    /// collision counts: garble still means servos are present. Silence is
+    /// re-probed settled (the walk's hardening) before trusting it.
+    pub async fn bus_present(&mut self) -> Result<bool, Error> {
+        Ok(!matches!(
+            probe_settled(self, 0, &[0u8; UID_LEN]).await?,
+            Verdict::Empty
+        ))
+    }
+
+    /// Find the bus rate by ENUM probe: the 1M protocol default first, then the
+    /// remaining rates ascending. Leaves the bus controller at the found rate (at
+    /// the last probed rate when nothing answered).
+    pub async fn find_bus_baud(&mut self) -> Result<Option<BaudRate>, Error> {
+        const ORDER: [BaudRate; 4] = [
+            BaudRate::B1000000,
+            BaudRate::B500000,
+            BaudRate::B2000000,
+            BaudRate::B3000000,
+        ];
+        for rate in ORDER {
+            self.bus_baud(rate).await?;
+            if self.bus_present().await? {
+                return Ok(Some(rate));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Broadcast ASSIGN: the sole UID matcher takes `new_id` and acks from it.
+    pub async fn assign(&mut self, uid: &Uid, new_id: Id) -> Result<(), Error> {
+        let mut p = [0u8; 2 + UID_LEN + 1];
+        let n = build::mgmt_assign(&mut p, &uid.0, new_id).expect("assign payload fits");
+        let inst = Inst::instruction(Opcode::Mgmt, 0);
+        let reply = self.exchange(Id::BROADCAST, inst, &p[..n]).await?;
+        expect_ok_from(&reply, new_id)
+    }
+
+    /// Broadcast CAL trains (>= 2 per protocol sec 8.3 boot guidance: the
+    /// second train finishes weak-step chips), blind: no readback. See
+    /// [`Self::cal_verify`] for the per-servo convergence trace.
+    pub async fn cal(&mut self, trains: u8, gap_us: u16, gaps: u8) -> Result<(), Error> {
+        let inst = Inst::instruction(Opcode::Mgmt, 0);
+        for _ in 0..trains {
+            let mut p = [0u8; 8];
+            let n = build::mgmt_cal(&mut p, gap_us, gaps).expect("cal payload fits");
+            self.exchange(Id::BROADCAST, inst, &p[..n]).await?;
+        }
+        Ok(())
+    }
+
+    /// MGMT SAVE: the servo gates it itself (torque on answers `access`), so
+    /// there is no client-side pre-check by design.
+    pub async fn save(&mut self, id: Id) -> Result<(), Error> {
+        mgmt_op(self, id, build::mgmt_save).await
+    }
+
+    /// MGMT REBOOT back into the app (protocol sec 8.5).
+    pub async fn reboot(&mut self, id: Id) -> Result<(), Error> {
+        reboot_into(self, id, Reboot::App).await
+    }
+
+    /// MGMT REBOOT into the bootloader, which then runs at `baud` (protocol
+    /// sec 8.6).
+    pub async fn reboot_bootloader(&mut self, id: Id, baud: BaudRate) -> Result<(), Error> {
+        reboot_into(self, id, Reboot::Bootloader(baud)).await
+    }
+
+    pub async fn factory(&mut self, id: Id) -> Result<(), Error> {
+        mgmt_op(self, id, build::mgmt_factory).await
+    }
+
+    /// Rescue the bus, then report who answers at the rescue rate.
+    pub async fn rescue_sweep(&mut self, ids: &[Id]) -> Result<Vec<(Id, bool)>, Error> {
+        self.rescue().await?;
+        ping_sweep(self, ids).await
+    }
+
+    /// Fleet baud migration, servo-first: every target acks
+    /// the register write at the old rate and applies it deferred, then the
+    /// bus controller follows, then the ping sweep reports the reunion.
+    pub async fn set_baud(&mut self, ids: &[Id], rate: BaudRate) -> Result<Vec<(Id, bool)>, Error> {
+        // The rate register is a protocol block's: every target must be of
+        // this host's layout before any is written.
+        for &id in ids {
+            self.check_layout(id).await?;
+        }
+        for &id in ids {
+            match self
+                .write(
+                    id,
+                    table::addr::config::common::BAUD_RATE_IDX,
+                    &[rate.as_idx()],
+                )
+                .await
+            {
+                Ok(()) => {}
+                // Indeterminate: the servo may have applied with the ack lost
+                // (silicon-observed), and a retry at the old rate can only
+                // garble an applied switch - the reunion sweep is the verdict.
+                Err(Error::Timeout { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.bus_baud(rate).await?;
+        // Pacing: the write burst was cross-rate garble to every servo
+        // that already applied - one settle of quiet lets parked resolvers
+        // starve out before the sweep asks for proof of life.
+        settle(self).await;
+        ping_sweep(self, ids).await
+    }
+
+    /// CAL with convergence readback: one broadcast train at a time, each
+    /// listed servo's `trim_steps` sampled after every train.
+    pub async fn cal_verify(
+        &mut self,
+        ids: &[Id],
+        trains: u8,
+        gap_us: u16,
+        gaps: u8,
+    ) -> Result<Vec<CalTrace>, Error> {
+        for &id in ids {
+            self.check_layout(id).await?;
+        }
+        let mut traces: Vec<CalTrace> = ids
+            .iter()
+            .map(|&id| CalTrace {
+                id,
+                trims: Vec::with_capacity(trains as usize),
+            })
+            .collect();
+        for _ in 0..trains {
+            self.cal(1, gap_us, gaps).await?;
+            for trace in &mut traces {
+                let b = self
+                    .read(trace.id, table::addr::telemetry::common::TRIM_STEPS, 1)
+                    .await?;
+                trace.trims.push(*b.first().unwrap_or(&0) as i8);
+            }
+        }
+        Ok(traces)
+    }
 }
 
 async fn walk<P: Pipe>(c: &mut Client<P>) -> Result<Vec<Found>, Error> {
@@ -205,83 +366,6 @@ async fn walk<P: Pipe>(c: &mut Client<P>) -> Result<Vec<Found>, Error> {
     Ok(found)
 }
 
-/// Whether anything answers a root ENUM probe at the current rate - a
-/// collision counts: garble still means servos are present. Silence is
-/// re-probed settled (the walk's hardening) before trusting it.
-pub async fn bus_present<P: Pipe>(c: &mut Client<P>) -> Result<bool, Error> {
-    Ok(!matches!(
-        probe_settled(c, 0, &[0u8; UID_LEN]).await?,
-        Verdict::Empty
-    ))
-}
-
-/// Find the bus rate by ENUM probe: the 1M protocol default first, then the
-/// remaining rates ascending. Leaves the bus controller at the found rate (at
-/// the last probed rate when nothing answered).
-pub async fn find_bus_baud<P: Pipe>(c: &mut Client<P>) -> Result<Option<BaudRate>, Error> {
-    const ORDER: [BaudRate; 4] = [
-        BaudRate::B1000000,
-        BaudRate::B500000,
-        BaudRate::B2000000,
-        BaudRate::B3000000,
-    ];
-    for rate in ORDER {
-        c.bus_baud(rate).await?;
-        if bus_present(c).await? {
-            return Ok(Some(rate));
-        }
-    }
-    Ok(None)
-}
-
-/// Broadcast ASSIGN: the sole UID matcher takes `new_id` and acks from it.
-pub async fn assign<P: Pipe>(c: &mut Client<P>, uid: &Uid, new_id: Id) -> Result<(), Error> {
-    let mut p = [0u8; 2 + UID_LEN + 1];
-    let n = build::mgmt_assign(&mut p, &uid.0, new_id).expect("assign payload fits");
-    let inst = Inst::instruction(Opcode::Mgmt, 0);
-    let reply = c.exchange(Id::BROADCAST, inst, &p[..n]).await?;
-    expect_ok_from(&reply, new_id)
-}
-
-/// Broadcast CAL trains (>= 2 per protocol sec 8.3 boot guidance: the
-/// second train finishes weak-step chips), blind: no readback. See
-/// [`cal_verify`] for the per-servo convergence trace.
-pub async fn cal<P: Pipe>(
-    c: &mut Client<P>,
-    trains: u8,
-    gap_us: u16,
-    gaps: u8,
-) -> Result<(), Error> {
-    let inst = Inst::instruction(Opcode::Mgmt, 0);
-    for _ in 0..trains {
-        let mut p = [0u8; 8];
-        let n = build::mgmt_cal(&mut p, gap_us, gaps).expect("cal payload fits");
-        c.exchange(Id::BROADCAST, inst, &p[..n]).await?;
-    }
-    Ok(())
-}
-
-/// MGMT SAVE: the servo gates it itself (torque on answers `access`), so
-/// there is no client-side pre-check by design.
-pub async fn save<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<(), Error> {
-    mgmt_op(c, id, build::mgmt_save).await
-}
-
-/// MGMT REBOOT back into the app (protocol sec 8.5).
-pub async fn reboot<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<(), Error> {
-    reboot_into(c, id, Reboot::App).await
-}
-
-/// MGMT REBOOT into the bootloader, which then runs at `baud` (protocol
-/// sec 8.6).
-pub async fn reboot_bootloader<P: Pipe>(
-    c: &mut Client<P>,
-    id: Id,
-    baud: BaudRate,
-) -> Result<(), Error> {
-    reboot_into(c, id, Reboot::Bootloader(baud)).await
-}
-
 async fn reboot_into<P: Pipe>(
     c: &mut Client<P>,
     id: Id,
@@ -292,10 +376,6 @@ async fn reboot_into<P: Pipe>(
     let inst = Inst::instruction(Opcode::Mgmt, 0);
     let reply = c.exchange(id, inst, &p[..n]).await?;
     expect_ok_from(&reply, id)
-}
-
-pub async fn factory<P: Pipe>(c: &mut Client<P>, id: Id) -> Result<(), Error> {
-    mgmt_op(c, id, build::mgmt_factory).await
 }
 
 /// A MGMT sub-op with no args: `build` is its payload builder.
@@ -309,100 +389,6 @@ async fn mgmt_op<P: Pipe>(
     let inst = Inst::instruction(Opcode::Mgmt, 0);
     let reply = c.exchange(id, inst, &p[..n]).await?;
     expect_ok_from(&reply, id)
-}
-
-/// Rescue the bus, then report who answers at the rescue rate.
-pub async fn rescue_sweep<P: Pipe>(
-    c: &mut Client<P>,
-    ids: &[Id],
-) -> Result<Vec<(Id, bool)>, Error> {
-    c.rescue().await?;
-    ping_sweep(c, ids).await
-}
-
-/// Fleet baud migration, servo-first: every target acks
-/// the register write at the old rate and applies it deferred, then the
-/// bus controller follows, then the ping sweep reports the reunion.
-pub async fn set_baud<P: Pipe>(
-    c: &mut Client<P>,
-    ids: &[Id],
-    rate: BaudRate,
-) -> Result<Vec<(Id, bool)>, Error> {
-    // The rate register is a protocol block's: every target must be of
-    // this host's layout before any is written.
-    for &id in ids {
-        c.check_layout(id).await?;
-    }
-    for &id in ids {
-        match c
-            .write(
-                id,
-                table::addr::config::common::BAUD_RATE_IDX,
-                &[rate.as_idx()],
-            )
-            .await
-        {
-            Ok(()) => {}
-            // Indeterminate: the servo may have applied with the ack lost
-            // (silicon-observed), and a retry at the old rate can only
-            // garble an applied switch - the reunion sweep is the verdict.
-            Err(Error::Timeout { .. }) => {}
-            Err(e) => return Err(e),
-        }
-    }
-    c.bus_baud(rate).await?;
-    // Pacing: the write burst was cross-rate garble to every servo
-    // that already applied - one settle of quiet lets parked resolvers
-    // starve out before the sweep asks for proof of life.
-    settle(c).await;
-    ping_sweep(c, ids).await
-}
-
-/// Per-servo trim trace from a CAL run: `trims[k]` is the applied total
-/// after train k+1.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CalTrace {
-    pub id: Id,
-    pub trims: Vec<i8>,
-}
-
-impl CalTrace {
-    /// Converged = the last two trains agreed (protocol sec 8.3: a train
-    /// that moves nothing has nothing left to move).
-    pub fn converged(&self) -> bool {
-        matches!(self.trims.as_slice(), [.., a, b] if a == b)
-    }
-}
-
-/// CAL with convergence readback: one broadcast train at a time, each
-/// listed servo's `trim_steps` sampled after every train.
-pub async fn cal_verify<P: Pipe>(
-    c: &mut Client<P>,
-    ids: &[Id],
-    trains: u8,
-    gap_us: u16,
-    gaps: u8,
-) -> Result<Vec<CalTrace>, Error> {
-    for &id in ids {
-        c.check_layout(id).await?;
-    }
-    let mut traces: Vec<CalTrace> = ids
-        .iter()
-        .map(|&id| CalTrace {
-            id,
-            trims: Vec::with_capacity(trains as usize),
-        })
-        .collect();
-    for _ in 0..trains {
-        cal(c, 1, gap_us, gaps).await?;
-        for trace in &mut traces {
-            let b = c
-                .read(trace.id, table::addr::telemetry::common::TRIM_STEPS, 1)
-                .await?;
-            trace.trims.push(*b.first().unwrap_or(&0) as i8);
-        }
-    }
-    Ok(traces)
 }
 
 async fn ping_sweep<P: Pipe>(c: &mut Client<P>, ids: &[Id]) -> Result<Vec<(Id, bool)>, Error> {

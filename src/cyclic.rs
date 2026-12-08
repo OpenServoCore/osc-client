@@ -1,5 +1,5 @@
 //! The hot loop as a mechanism: configure a [`Cycle`] once,
-//! then [`Cycle::step`] forever - GWRITE(HOLD) per group, one COMMIT so the
+//! then [`Client::step`] forever - GWRITE(HOLD) per group, one COMMIT so the
 //! fleet applies in the same instant, then the telemetry GREAD. The chain is
 //! the implicit ack: a rejected write surfaces as ALERT on that servo's
 //! status. Pacing is the caller's; there is no timer here.
@@ -42,36 +42,35 @@ impl Cycle {
     pub fn payload_slots(&self) -> usize {
         self.groups.iter().map(|g| g.ids.len()).sum()
     }
+}
 
-    /// One hot-loop exchange. `payloads` is group-major (see
-    /// [`Self::payload_slots`]); a wrong slot count or slice width is a
+impl<P: Pipe> Client<P> {
+    /// One hot-loop exchange of `cycle`. `payloads` is group-major (see
+    /// [`Cycle::payload_slots`]); a wrong slot count or slice width is a
     /// caller bug and answers [`Invalid::Mismatch`] without touching the
     /// wire.
-    pub async fn step<P: Pipe>(
-        &self,
-        c: &mut Client<P>,
-        payloads: &[&[u8]],
-    ) -> Result<Chain, Error> {
-        let widths = self
+    pub async fn step(&mut self, cycle: &Cycle, payloads: &[&[u8]]) -> Result<Chain, Error> {
+        let widths = cycle
             .groups
             .iter()
             .flat_map(|g| g.ids.iter().map(|_| g.count as usize));
-        if payloads.len() != self.payload_slots() || widths.zip(payloads).any(|(w, d)| d.len() != w)
+        if payloads.len() != cycle.payload_slots()
+            || widths.zip(payloads).any(|(w, d)| d.len() != w)
         {
             return Err(Invalid::Mismatch.into());
         }
         let mut next = payloads;
-        for g in &self.groups {
+        for g in &cycle.groups {
             let (batch, rest) = next.split_at(g.ids.len());
             next = rest;
             let pairs: Vec<(Id, &[u8])> =
                 g.ids.iter().copied().zip(batch.iter().copied()).collect();
-            c.gwrite_hold(g.addr, g.count, &pairs).await?;
+            self.gwrite_hold(g.addr, g.count, &pairs).await?;
         }
-        c.commit().await?;
-        match &self.telemetry {
-            Telemetry::Span { ids, addr, count } => c.gread(ids, *addr, *count).await,
-            Telemetry::Profile { ids, slot } => c.gread_profile(ids, *slot).await,
+        self.commit().await?;
+        match &cycle.telemetry {
+            Telemetry::Span { ids, addr, count } => self.gread(ids, *addr, *count).await,
+            Telemetry::Profile { ids, slot } => self.gread_profile(ids, *slot).await,
         }
     }
 }
@@ -101,7 +100,7 @@ mod tests {
         );
         let (good, bad) = ([0u8; 4], [0u8; 5]);
         assert_eq!(
-            block_on(cycle.step(&mut c, &[&good, &bad])),
+            block_on(c.step(&cycle, &[&good, &bad])),
             Err(Error::Invalid(Invalid::Mismatch))
         );
         assert_eq!(c.pipe_mut().sent.len(), 1, "only GET_INFO went out");

@@ -153,31 +153,35 @@ pub fn mode_names(refused: u8, d: &Descriptor) -> Vec<String> {
         .collect()
 }
 
-pub async fn read<P: Pipe>(c: &mut Client<P>, id: Id, d: &Descriptor) -> Result<StoreState, Error> {
-    c.check_layout(id).await?;
-    let refused = field(d, "refused_modes")?;
-    let code = field(d, "fault_code")?;
-    let end = |f: &crate::descriptor::Field| {
-        f.addr
-            .checked_add(f.width)
-            .ok_or_else(|| Error::Descriptor(format!("{} in {} ends past 0xFFFF", f.name, d.model)))
-    };
-    let lo = table::addr::telemetry::common::STATUS_FLAGS;
-    let hi = end(refused)?.max(end(code)?);
-    let b = c.read_span(id, lo, hi).await?;
-    let at = |f: &str, addr: u16| {
-        addr.checked_sub(lo)
-            .and_then(|i| b.get(i as usize))
-            .copied()
-            .ok_or_else(|| Error::Descriptor(format!("{f} in {} lies below status_flags", d.model)))
-    };
-    let refused = at(&refused.name, refused.addr)?;
-    Ok(StoreState {
-        status: at("status_flags", lo)?,
-        refused,
-        fault_code: at(&code.name, code.addr)?,
-        refused_modes: mode_names(refused, d),
-    })
+impl<P: Pipe> Client<P> {
+    pub async fn store_state(&mut self, id: Id, d: &Descriptor) -> Result<StoreState, Error> {
+        self.check_layout(id).await?;
+        let refused = field(d, "refused_modes")?;
+        let code = field(d, "fault_code")?;
+        let end = |f: &crate::descriptor::Field| {
+            f.addr.checked_add(f.width).ok_or_else(|| {
+                Error::Descriptor(format!("{} in {} ends past 0xFFFF", f.name, d.model))
+            })
+        };
+        let lo = table::addr::telemetry::common::STATUS_FLAGS;
+        let hi = end(refused)?.max(end(code)?);
+        let b = self.read_span(id, lo, hi).await?;
+        let at = |f: &str, addr: u16| {
+            addr.checked_sub(lo)
+                .and_then(|i| b.get(i as usize))
+                .copied()
+                .ok_or_else(|| {
+                    Error::Descriptor(format!("{f} in {} lies below status_flags", d.model))
+                })
+        };
+        let refused = at(&refused.name, refused.addr)?;
+        Ok(StoreState {
+            status: at("status_flags", lo)?,
+            refused,
+            fault_code: at(&code.name, code.addr)?,
+            refused_modes: mode_names(refused, d),
+        })
+    }
 }
 
 fn field<'a>(d: &'a Descriptor, name: &str) -> Result<&'a crate::descriptor::Field, Error> {
