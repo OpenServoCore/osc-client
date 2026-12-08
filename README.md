@@ -24,6 +24,8 @@ The library needs an osc-adapter on a USB port. The osc-adapter is a WCH-LinkE t
 osc-client = { git = "https://github.com/OpenServoCore/osc-client", branch = "main" }
 ```
 
+osc-client re-exports osc-servo-abi as `osc_client::abi`, osc-protocol as `osc_client::protocol` and osc-adapter-protocol as `osc_client::adapter_protocol`, so that a program which uses their types through osc-client has one version of each type in its build.
+
 This program finds the bus rate and lists every servo on the bus:
 
 ```rust
@@ -67,7 +69,7 @@ The wasm bindings are in [osc-client-web](https://github.com/OpenServoCore/osc-c
 
 **The transport is a `Pipe`.** `Client` is generic over `pipe::Pipe`. A `Pipe` carries the OSC adapter protocol to one adapter: it opens a session, then moves an ordered byte stream in each direction. The trait's documentation lists what a transport must provide. `NusbPipe`, the WebUSB pipe and `FakePipe` implement it, and so can any other transport. The USB pipes find the adapter by its vendor and product IDs and by the class of its interface. `FakePipe::new(rate, &ids)` runs the real adapter code and real servo firmware in a simulation, with simulated time.
 
-**Registers by address, names by descriptor.** Calls read and write the control table by address and length. The common registers that every servo has are constants from [osc-servo-abi](https://github.com/OpenServoCore/osc-servo-abi). The library has no built-in descriptor. For register names, the caller passes the descriptor JSON to `descriptor::Descriptor::parse`. Calls on the common register blocks first check the servo's table layout. If the servo has another layout, the call returns `Error::Layout` and the client sends nothing to the servo. Only the firmware update (`boot`) still reaches that servo.
+**Registers by address, names by descriptor.** Calls read and write the control table by address and length. The common registers that every servo has are constants from [osc-servo-abi](https://github.com/OpenServoCore/osc-servo-abi), in `osc_client::abi::table`. The library has no built-in descriptor. For register names, the caller passes the descriptor JSON to `descriptor::Descriptor::parse`. Calls on the common register blocks first check the servo's table layout. If the servo has another layout, the call returns `Error::Layout` and the client sends nothing to the servo. Only the firmware update (`boot`) still reaches that servo.
 
 **Errors follow the protocol's layers.** `Error::Pipe` is a transport failure. `Error::Invalid` means the client refused the program's input and sent nothing, for example a payload longer than a frame or an empty id list. `Error::Link` means the adapter refused a request (`LinkError::Rejected`), or the session lost track of the records (`LinkError::Desync`). After a desync the program must connect again. `connect` answers `LinkError::Version`, with both version numbers, for an adapter that speaks another version of the adapter protocol. Such an adapter needs a firmware update: `enter_bootloader` hands an adapter of any version to its bootloader without a connection. `Error::UnexpectedReply` means a reply had another shape than the call expects. The session is still in step, and the next call works. `Error::Timeout` means no servo replied in time. `Error::Servo` means the servo answered a result code other than OK. The ALERT bit on a reply is a flag on that reply. It is not an error.
 
@@ -77,7 +79,7 @@ The wasm bindings are in [osc-client-web](https://github.com/OpenServoCore/osc-c
 
 - API documentation: `cargo doc --open`.
 - [The OSC protocol specification](https://github.com/OpenServoCore/osc-protocol/blob/main/docs/specification.md): the frames, the instructions, the management plane and the timing rules.
-- [The OSC adapter protocol specification](https://github.com/OpenServoCore/osc-adapter-protocol/blob/main/docs/specification.md): sessions, records and the USB binding between the host and the osc-adapter. The [osc-adapter-protocol](https://github.com/OpenServoCore/osc-adapter-protocol) crate implements it, and osc-client re-exports it as `osc_client::protocol`.
+- [The OSC adapter protocol specification](https://github.com/OpenServoCore/osc-adapter-protocol/blob/main/docs/specification.md): sessions, records and the USB binding between the host and the osc-adapter. The [osc-adapter-protocol](https://github.com/OpenServoCore/osc-adapter-protocol) crate implements it, and osc-client re-exports it as `osc_client::adapter_protocol`.
 - [Descriptors](https://github.com/OpenServoCore/osc-servo-abi/blob/main/docs/descriptors.md): what a descriptor file holds.
 - [osc-bus](https://github.com/OpenServoCore/osc-bus): a command line tool built on this library. It is a full example of the use of the library.
 

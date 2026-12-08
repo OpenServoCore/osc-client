@@ -1,6 +1,6 @@
 //! osc-client - the host-side client for the OSC bus.
 //! It is transport-generic. An async [`Client`] speaks the OSC adapter
-//! protocol ([`protocol`]) over any [`pipe::Pipe`]; [`blocking`] wraps it for
+//! protocol ([`adapter_protocol`]) over any [`pipe::Pipe`]; [`blocking`] wraps it for
 //! synchronous callers. Register access is raw addr+len; protocol-normative
 //! common registers arrive as osc-servo-abi consts, per-model names through
 //! a [`descriptor`] the caller supplies (none is compiled in).
@@ -46,7 +46,12 @@ pub use error::{Error, Invalid, LinkError};
 pub use session::AdapterInfo;
 
 /// The OSC adapter protocol's records, codes and results.
-pub use osc_adapter_protocol as protocol;
+pub use osc_adapter_protocol as adapter_protocol;
 pub use osc_adapter_protocol::code::{BusMode, ErrorCode, Expect, Outcome};
+/// The OSC protocol: ids, instructions, result codes and the frame builders.
+pub use osc_protocol as protocol;
 pub use osc_protocol::wire::{Id, Inst, MgmtOp, Opcode, ResultCode};
+/// The servo ABI: the control table's addresses and widths, its layout
+/// version and the descriptors.
+pub use osc_servo_abi as abi;
 pub use osc_servo_abi::baud::BaudRate;

@@ -1,6 +1,6 @@
+use osc_client::adapter_protocol::request::Request;
 use osc_client::blocking::Client;
 use osc_client::fake::FakePipe;
-use osc_client::protocol::request::Request;
 use osc_client::session::{AdapterInfo, Record, Session};
 use osc_client::{
     BaudRate, BusMode, Error, ErrorCode, Expect, Id, Inst, Invalid, LinkError, Opcode, Outcome,
@@ -12,8 +12,8 @@ use crate::support::fleet;
 #[test]
 fn connect_reports_adapter_info() {
     use osc_adapter_core::server::{MAX_REQUEST, MAX_RESPONSE};
-    use osc_client::protocol::code::Features;
-    use osc_client::protocol::result::VERSION;
+    use osc_client::adapter_protocol::code::Features;
+    use osc_client::adapter_protocol::result::VERSION;
     let c = fleet(&[1]);
     let info = c.info();
     assert_eq!(info.version, VERSION);

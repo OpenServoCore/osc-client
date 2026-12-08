@@ -3,9 +3,9 @@
 //!   cargo run --example read_register -- 3
 
 use osc_client::Id;
+use osc_client::abi::table::telemetry::field::estimates::THETA_HAT_Q16;
 use osc_client::blocking::Client;
 use osc_client::nusb::NusbPipe;
-use osc_servo_abi::table::telemetry::field::estimates::THETA_HAT_Q16;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let id = match std::env::args().nth(1) {
