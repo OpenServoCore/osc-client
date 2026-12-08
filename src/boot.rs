@@ -1,7 +1,7 @@
 //! tinyboot commands over TB_EXCHANGE (adapter-protocol sec 8), typed both ways. The
-//! bus must already be in tinyboot mode ([`Client::set_bus`]). `select`
-//! addresses the fleet; every other command reaches only the device the
-//! last `select` left selected.
+//! bus must already be in tinyboot mode ([`Client::set_bus`]).
+//! [`Client::boot_select`] addresses the fleet; every other command reaches
+//! only the device the last select left selected.
 
 use std::fmt;
 use std::time::Duration;
@@ -15,17 +15,16 @@ pub use tinyboot_protocol::{BaudRate, Cmd, ResetFlags, Status, WriteFlags, unpac
 
 mod update;
 pub use update::{
-    APP_UP, BootDevice, CHIP_UID, Chosen, Device, Fate, Phase, Progress, Report, UpdateError, apps,
-    confirm, enter, list, update,
+    APP_UP, BootDevice, CHIP_UID, Chosen, Device, Fate, Phase, Progress, Report, UpdateError,
 };
 
 use crate::client::{Client, TbFrame, TbReply};
 use crate::error::{Error, Invalid, LinkError};
 use crate::pipe::Pipe;
 
-/// The devices a `select` drew: each clean reply's id, as the device sent
-/// it (least significant byte first), and the garble the exchange heard.
-/// Any garble means more than one device answered.
+/// The devices a [`Client::boot_select`] drew: each clean reply's id, as
+/// the device sent it (least significant byte first), and the garble the
+/// exchange heard. Any garble means more than one device answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selected {
     pub ids: Vec<Vec<u8>>,
@@ -52,93 +51,241 @@ pub struct BootInfo {
     pub max_payload: u16,
 }
 
-/// Select every device whose id starts with the first `bits` bits of
-/// `prefix` (bit `k` is `prefix[k / 8] >> (k % 8) & 1`) and deselect the
-/// rest. Each selected device answers with its id after a slot drawn from
-/// `seed`. A `prefix` shorter than `bits` is refused unsent as
-/// [`Invalid::Mismatch`].
-pub async fn select<P: Pipe>(
-    c: &mut Client<P>,
-    seed: u8,
-    prefix: &[u8],
-    bits: u8,
-) -> Result<Selected, Error> {
-    let Some(prefix) = prefix.get(..bits.div_ceil(8) as usize) else {
-        return Err(Invalid::Mismatch.into());
-    };
-    let mut data = vec![seed, bits];
-    data.extend_from_slice(prefix);
-    let window = select_window(c.info().bps, prefix.len());
-    let r = c
-        .tb_exchange(collect(window), Cmd::Select as u8, 0, 0, &data)
-        .await?;
-    selected(r)
-}
-
-/// Every device's id, sorted bytewise as sent: a depth-first walk of
-/// `select` prefixes that splits wherever more than one device answers. A
-/// lone reply short of its whole id is confirmed by both one-bit children
-/// (protocol sec 8.2): the device answers alone under its own and nothing
-/// answers under the other, else the prefix splits. On a clean bus it
-/// costs `3S + 2 + 2N - 3W` probes for `N` devices, `S` the prefixes two
-/// or more ids share, `W` the ids found by their whole length, which need
-/// no confirm. The walk leaves the selection to its last probe: select
-/// by full id before any other command.
-pub async fn discover<P: Pipe>(c: &mut Client<P>) -> Result<Vec<Vec<u8>>, Error> {
-    const FULL: u8 = (MAX_UID * 8) as u8;
-    const FULL_DEPTH_RETRIES: usize = 3;
-    let mut seed = 0;
-    let mut found = Vec::new();
-    let mut stack = vec![(0u8, [0u8; MAX_UID as usize])];
-    while let Some((bits, prefix)) = stack.pop() {
-        let mut p = probe(c, &mut seed, &prefix, bits).await?;
-        if p == Probe::Empty {
-            p = probe(c, &mut seed, &prefix, bits).await?;
-        }
-        if bits == FULL {
-            // Ids are unique, so at most one device matches a full-depth
-            // prefix: a collision here is noise. Retry, then skip the leaf.
-            for _ in 0..FULL_DEPTH_RETRIES {
-                if p != Probe::Many {
-                    break;
-                }
-                p = probe(c, &mut seed, &prefix, bits).await?;
-            }
-        }
-        let mut one = prefix;
-        if bits < FULL {
-            one[bits as usize / 8] |= 1 << (bits % 8);
-        }
-        let split = match p {
-            Probe::Empty => false,
-            // A prefix as long as the id selects that device alone.
-            Probe::One(id) if usize::from(bits) >= id.len().min(MAX_UID as usize) * 8 => {
-                found.push(id);
-                false
-            }
-            Probe::One(id) => {
-                let set = id[bits as usize / 8] >> (bits % 8) & 1 == 1;
-                let (own, other) = if set { (one, prefix) } else { (prefix, one) };
-                let mine = probe(c, &mut seed, &own, bits + 1).await?;
-                let mut rest = probe(c, &mut seed, &other, bits + 1).await?;
-                if rest == Probe::Empty {
-                    rest = probe(c, &mut seed, &other, bits + 1).await?;
-                }
-                let alone = rest == Probe::Empty && matches!(&mine, Probe::One(m) if *m == id);
-                if alone {
-                    found.push(id);
-                }
-                !alone
-            }
-            Probe::Many => bits < FULL,
+impl<P: Pipe> Client<P> {
+    /// Select every device whose id starts with the first `bits` bits of
+    /// `prefix` (bit `k` is `prefix[k / 8] >> (k % 8) & 1`) and deselect the
+    /// rest. Each selected device answers with its id after a slot drawn from
+    /// `seed`. A `prefix` shorter than `bits` is refused unsent as
+    /// [`Invalid::Mismatch`].
+    pub async fn boot_select(
+        &mut self,
+        seed: u8,
+        prefix: &[u8],
+        bits: u8,
+    ) -> Result<Selected, Error> {
+        let Some(prefix) = prefix.get(..bits.div_ceil(8) as usize) else {
+            return Err(Invalid::Mismatch.into());
         };
-        if split {
-            stack.push((bits + 1, one));
-            stack.push((bits + 1, prefix));
-        }
+        let mut data = vec![seed, bits];
+        data.extend_from_slice(prefix);
+        let window = select_window(self.info().bps, prefix.len());
+        let r = self
+            .tb_exchange(collect(window), Cmd::Select as u8, 0, 0, &data)
+            .await?;
+        selected(r)
     }
-    found.sort();
-    Ok(found)
+
+    /// Every device's id, sorted bytewise as sent: a depth-first walk of
+    /// `select` prefixes that splits wherever more than one device answers. A
+    /// lone reply short of its whole id is confirmed by both one-bit children
+    /// (protocol sec 8.2): the device answers alone under its own and nothing
+    /// answers under the other, else the prefix splits. On a clean bus it
+    /// costs `3S + 2 + 2N - 3W` probes for `N` devices, `S` the prefixes two
+    /// or more ids share, `W` the ids found by their whole length, which need
+    /// no confirm. The walk leaves the selection to its last probe: select
+    /// by full id before any other command.
+    pub async fn boot_discover(&mut self) -> Result<Vec<Vec<u8>>, Error> {
+        const FULL: u8 = (MAX_UID * 8) as u8;
+        const FULL_DEPTH_RETRIES: usize = 3;
+        let mut seed = 0;
+        let mut found = Vec::new();
+        let mut stack = vec![(0u8, [0u8; MAX_UID as usize])];
+        while let Some((bits, prefix)) = stack.pop() {
+            let mut p = probe(self, &mut seed, &prefix, bits).await?;
+            if p == Probe::Empty {
+                p = probe(self, &mut seed, &prefix, bits).await?;
+            }
+            if bits == FULL {
+                // Ids are unique, so at most one device matches a full-depth
+                // prefix: a collision here is noise. Retry, then skip the leaf.
+                for _ in 0..FULL_DEPTH_RETRIES {
+                    if p != Probe::Many {
+                        break;
+                    }
+                    p = probe(self, &mut seed, &prefix, bits).await?;
+                }
+            }
+            let mut one = prefix;
+            if bits < FULL {
+                one[bits as usize / 8] |= 1 << (bits % 8);
+            }
+            let split = match p {
+                Probe::Empty => false,
+                // A prefix as long as the id selects that device alone.
+                Probe::One(id) if usize::from(bits) >= id.len().min(MAX_UID as usize) * 8 => {
+                    found.push(id);
+                    false
+                }
+                Probe::One(id) => {
+                    let set = id[bits as usize / 8] >> (bits % 8) & 1 == 1;
+                    let (own, other) = if set { (one, prefix) } else { (prefix, one) };
+                    let mine = probe(self, &mut seed, &own, bits + 1).await?;
+                    let mut rest = probe(self, &mut seed, &other, bits + 1).await?;
+                    if rest == Probe::Empty {
+                        rest = probe(self, &mut seed, &other, bits + 1).await?;
+                    }
+                    let alone = rest == Probe::Empty && matches!(&mine, Probe::One(m) if *m == id);
+                    if alone {
+                        found.push(id);
+                    }
+                    !alone
+                }
+                Probe::Many => bits < FULL,
+            };
+            if split {
+                stack.push((bits + 1, one));
+                stack.push((bits + 1, prefix));
+            }
+        }
+        found.sort();
+        Ok(found)
+    }
+
+    pub async fn boot_info(&mut self) -> Result<BootInfo, Error> {
+        let window = info_window(self.info().bps);
+        let f = one(self, window, Cmd::Info, 0, 0, &[]).await?;
+        info_from(check(&f, Cmd::Info, 0)?)
+    }
+
+    /// Erase `byte_count` bytes from app offset `addr`, both whole erase pages
+    /// ([`BootInfo::erase_size`]). The first erase starts an update.
+    pub async fn boot_erase(&mut self, addr: u32, byte_count: u16) -> Result<(), Error> {
+        let window = erase_window(self.info().bps, byte_count);
+        let f = one(self, window, Cmd::Erase, addr, 0, &byte_count.to_le_bytes()).await?;
+        check(&f, Cmd::Erase, addr).map(drop)
+    }
+
+    /// Write `data` at app offset `addr`: a region's first write page-aligned,
+    /// each next one where the last ended. [`WriteFlags::FLUSH`] on a region's
+    /// last write commits its partial page.
+    pub async fn boot_write(
+        &mut self,
+        addr: u32,
+        data: &[u8],
+        flags: WriteFlags,
+    ) -> Result<(), Error> {
+        let window = write_window(self.info().bps, data.len(), flags);
+        let f = one(self, window, Cmd::Write, addr, flags.bits(), data).await?;
+        check(&f, Cmd::Write, addr).map(drop)
+    }
+
+    /// The CRC-16 of the app region's first `app_size` bytes; the device
+    /// stores it with the size and moves to validating.
+    pub async fn boot_verify(&mut self, app_size: u32) -> Result<u16, Error> {
+        let window = verify_window(self.info().bps, app_size);
+        let f = one(self, window, Cmd::Verify, app_size, 0, &[]).await?;
+        crc_from(check(&f, Cmd::Verify, app_size)?)
+    }
+
+    /// Reset to the bootloader under [`ResetFlags::BOOTLOADER`], else to the
+    /// app (refused mid-update). `Some(baud)` is stored as the bootloader's
+    /// rate first; the reply still leaves at the current one.
+    pub async fn boot_reset(
+        &mut self,
+        flags: ResetFlags,
+        baud: Option<BaudRate>,
+    ) -> Result<(), Error> {
+        let (flags, addr) = match baud {
+            Some(b) => (flags | ResetFlags::BAUD, b as u32),
+            None => (flags - ResetFlags::BAUD, 0),
+        };
+        let window = reset_window(self.info().bps, flags);
+        let f = one(self, window, Cmd::Reset, addr, flags.bits(), &[]).await?;
+        check(&f, Cmd::Reset, addr).map(drop)
+    }
+
+    /// Select every device, then reset them all to the app at once, so no app
+    /// hears a tinyboot byte after its own reset. The replies collide and none
+    /// is read. A device mid-update or with no app refuses and keeps waiting
+    /// (tinyboot-core 0.6.2).
+    pub async fn boot_reset_all(&mut self) -> Result<(), Error> {
+        let bps = self.info().bps;
+        let (seed, bits) = (0, 0);
+        let window = select_window(bps, 0);
+        self.tb_exchange(collect(window), Cmd::Select as u8, 0, 0, &[seed, bits])
+            .await?;
+        let flags = ResetFlags::empty();
+        let window = reset_window(bps, flags);
+        self.tb_exchange(collect(window), Cmd::Reset as u8, 0, flags.bits(), &[])
+            .await
+            .map(drop)
+    }
+
+    /// Install `image` on the waiting device whose full id is `uid`: select
+    /// it, refuse a foreign or oversized image before any erase, erase the
+    /// pages the image covers, write, verify. No reset and no retry: the
+    /// session owns both. `progress(written, total)` runs after each acked
+    /// write, in image bytes. The selection is left on `uid`.
+    pub async fn boot_install(
+        &mut self,
+        uid: &[u8],
+        image: &Image,
+        mut progress: impl FnMut(u32, u32),
+    ) -> Result<(), Error> {
+        select_one(self, uid).await?;
+        let info = self.boot_info().await?;
+        if info.erase_size == 0 {
+            return Err(Error::UnexpectedReply("an erase size above 0"));
+        }
+        if info.compat != COMPAT_UNSET && image.compat != info.compat {
+            return Err(InstallError::Incompatible {
+                image: image.compat,
+                device: info.compat,
+            }
+            .into());
+        }
+        let bytes = image.bytes();
+        let size = bytes.len() as u32;
+        // Writes go out in whole words, the last padded with 0xFF.
+        let padded = size.next_multiple_of(4);
+        let erase_size = u32::from(info.erase_size);
+        let erase_len = padded.next_multiple_of(erase_size);
+        if erase_len > info.capacity {
+            return Err(InstallError::TooLarge {
+                size,
+                capacity: info.capacity,
+            }
+            .into());
+        }
+
+        let span = u32::from(u16::MAX) / erase_size * erase_size;
+        for addr in (0..erase_len).step_by(span as usize) {
+            self.boot_erase(addr, (erase_len - addr).min(span) as u16)
+                .await?;
+        }
+
+        let chunk = u32::from(info.max_payload.min(self.info().max_tb_payload)) & !3;
+        if chunk == 0 {
+            return Err(Error::UnexpectedReply(
+                "a payload limit of at least one word",
+            ));
+        }
+        let mut buf = Vec::with_capacity(chunk as usize);
+        for addr in (0..padded).step_by(chunk as usize) {
+            let end = (addr + chunk).min(padded);
+            buf.clear();
+            buf.extend_from_slice(&bytes[addr as usize..end.min(size) as usize]);
+            buf.resize((end - addr) as usize, 0xFF);
+            let flags = if end == padded {
+                WriteFlags::FLUSH
+            } else {
+                WriteFlags::empty()
+            };
+            self.boot_write(addr, &buf, flags).await?;
+            progress(end.min(size), size);
+        }
+
+        let want = crc16(CRC_INIT, bytes);
+        let got = self.boot_verify(size).await?;
+        if got != want {
+            return Err(InstallError::CrcMismatch {
+                image: want,
+                device: got,
+            }
+            .into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(PartialEq)]
@@ -157,7 +304,7 @@ async fn probe<P: Pipe>(
     prefix: &[u8],
     bits: u8,
 ) -> Result<Probe, Error> {
-    let s = select(c, *seed, prefix, bits).await?;
+    let s = c.boot_select(*seed, prefix, bits).await?;
     *seed = seed.wrapping_add(1);
     Ok(match (s.ids.as_slice(), s.garble) {
         ([], 0) => Probe::Empty,
@@ -166,78 +313,8 @@ async fn probe<P: Pipe>(
     })
 }
 
-pub async fn info<P: Pipe>(c: &mut Client<P>) -> Result<BootInfo, Error> {
-    let window = info_window(c.info().bps);
-    let f = one(c, window, Cmd::Info, 0, 0, &[]).await?;
-    info_from(check(&f, Cmd::Info, 0)?)
-}
-
-/// Erase `byte_count` bytes from app offset `addr`, both whole erase pages
-/// ([`BootInfo::erase_size`]). The first erase starts an update.
-pub async fn erase<P: Pipe>(c: &mut Client<P>, addr: u32, byte_count: u16) -> Result<(), Error> {
-    let window = erase_window(c.info().bps, byte_count);
-    let f = one(c, window, Cmd::Erase, addr, 0, &byte_count.to_le_bytes()).await?;
-    check(&f, Cmd::Erase, addr).map(drop)
-}
-
 // The Erase request is its `EraseData`: one u16, little-endian.
 const _: () = assert!(size_of::<EraseData>() == 2);
-
-/// Write `data` at app offset `addr`: a region's first write page-aligned,
-/// each next one where the last ended. [`WriteFlags::FLUSH`] on a region's
-/// last write commits its partial page.
-pub async fn write<P: Pipe>(
-    c: &mut Client<P>,
-    addr: u32,
-    data: &[u8],
-    flags: WriteFlags,
-) -> Result<(), Error> {
-    let window = write_window(c.info().bps, data.len(), flags);
-    let f = one(c, window, Cmd::Write, addr, flags.bits(), data).await?;
-    check(&f, Cmd::Write, addr).map(drop)
-}
-
-/// The CRC-16 of the app region's first `app_size` bytes; the device
-/// stores it with the size and moves to validating.
-pub async fn verify<P: Pipe>(c: &mut Client<P>, app_size: u32) -> Result<u16, Error> {
-    let window = verify_window(c.info().bps, app_size);
-    let f = one(c, window, Cmd::Verify, app_size, 0, &[]).await?;
-    crc_from(check(&f, Cmd::Verify, app_size)?)
-}
-
-/// Reset to the bootloader under [`ResetFlags::BOOTLOADER`], else to the
-/// app (refused mid-update). `Some(baud)` is stored as the bootloader's
-/// rate first; the reply still leaves at the current one.
-pub async fn reset<P: Pipe>(
-    c: &mut Client<P>,
-    flags: ResetFlags,
-    baud: Option<BaudRate>,
-) -> Result<(), Error> {
-    let (flags, addr) = match baud {
-        Some(b) => (flags | ResetFlags::BAUD, b as u32),
-        None => (flags - ResetFlags::BAUD, 0),
-    };
-    let window = reset_window(c.info().bps, flags);
-    let f = one(c, window, Cmd::Reset, addr, flags.bits(), &[]).await?;
-    check(&f, Cmd::Reset, addr).map(drop)
-}
-
-/// Select every device, then reset them all to the app at once, so no app
-/// hears a tinyboot byte after its own reset. The replies collide and none
-/// is read. A device mid-update or with no app refuses and keeps waiting
-/// (tinyboot-core 0.6.2).
-pub async fn reset_all<P: Pipe>(c: &mut Client<P>) -> Result<(), Error> {
-    let bps = c.info().bps;
-    let (seed, bits) = (0, 0);
-    let window = select_window(bps, 0);
-    c.tb_exchange(collect(window), Cmd::Select as u8, 0, 0, &[seed, bits])
-        .await?;
-    let flags = ResetFlags::empty();
-    let window = reset_window(bps, flags);
-    c.tb_exchange(collect(window), Cmd::Reset as u8, 0, flags.bits(), &[])
-        .await
-        .map(drop)
-}
 
 /// A raw `.bin` app image. Its last six bytes are the tail tinyboot reads,
 /// `[compat u32, version u16]` little-endian, starting word-aligned.
@@ -318,7 +395,7 @@ impl fmt::Display for ImageError {
 
 impl std::error::Error for ImageError {}
 
-/// Why [`install`] stopped, short of a device status ([`Error::Boot`]).
+/// Why [`Client::boot_install`] stopped, short of a device status ([`Error::Boot`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InstallError {
@@ -367,81 +444,6 @@ impl From<InstallError> for Error {
     }
 }
 
-/// Install `image` on the waiting device whose full id is `uid`: select
-/// it, refuse a foreign or oversized image before any erase, erase the
-/// pages the image covers, write, verify. No reset and no retry: the
-/// session owns both. `progress(written, total)` runs after each acked
-/// write, in image bytes. The selection is left on `uid`.
-pub async fn install<P: Pipe>(
-    c: &mut Client<P>,
-    uid: &[u8],
-    image: &Image,
-    mut progress: impl FnMut(u32, u32),
-) -> Result<(), Error> {
-    select_one(c, uid).await?;
-    let info = info(c).await?;
-    if info.erase_size == 0 {
-        return Err(Error::UnexpectedReply("an erase size above 0"));
-    }
-    if info.compat != COMPAT_UNSET && image.compat != info.compat {
-        return Err(InstallError::Incompatible {
-            image: image.compat,
-            device: info.compat,
-        }
-        .into());
-    }
-    let bytes = image.bytes();
-    let size = bytes.len() as u32;
-    // Writes go out in whole words, the last padded with 0xFF.
-    let padded = size.next_multiple_of(4);
-    let erase_size = u32::from(info.erase_size);
-    let erase_len = padded.next_multiple_of(erase_size);
-    if erase_len > info.capacity {
-        return Err(InstallError::TooLarge {
-            size,
-            capacity: info.capacity,
-        }
-        .into());
-    }
-
-    let span = u32::from(u16::MAX) / erase_size * erase_size;
-    for addr in (0..erase_len).step_by(span as usize) {
-        erase(c, addr, (erase_len - addr).min(span) as u16).await?;
-    }
-
-    let chunk = u32::from(info.max_payload.min(c.info().max_tb_payload)) & !3;
-    if chunk == 0 {
-        return Err(Error::UnexpectedReply(
-            "a payload limit of at least one word",
-        ));
-    }
-    let mut buf = Vec::with_capacity(chunk as usize);
-    for addr in (0..padded).step_by(chunk as usize) {
-        let end = (addr + chunk).min(padded);
-        buf.clear();
-        buf.extend_from_slice(&bytes[addr as usize..end.min(size) as usize]);
-        buf.resize((end - addr) as usize, 0xFF);
-        let flags = if end == padded {
-            WriteFlags::FLUSH
-        } else {
-            WriteFlags::empty()
-        };
-        write(c, addr, &buf, flags).await?;
-        progress(end.min(size), size);
-    }
-
-    let want = crc16(CRC_INIT, bytes);
-    let got = verify(c, size).await?;
-    if got != want {
-        return Err(InstallError::CrcMismatch {
-            image: want,
-            device: got,
-        }
-        .into());
-    }
-    Ok(())
-}
-
 /// Select the device whose full id is `uid` and no other.
 async fn select_one<P: Pipe>(c: &mut Client<P>, uid: &[u8]) -> Result<(), Error> {
     if uid.is_empty() {
@@ -450,7 +452,7 @@ async fn select_one<P: Pipe>(c: &mut Client<P>, uid: &[u8]) -> Result<(), Error>
     if uid.len() as u64 > MAX_UID {
         return Err(Invalid::TooLong.into());
     }
-    let s = select(c, 0, uid, (uid.len() * 8) as u8).await?;
+    let s = c.boot_select(0, uid, (uid.len() * 8) as u8).await?;
     if s.garble != 0 || s.ids.as_slice() != [uid] {
         return Err(InstallError::NoDevice.into());
     }

@@ -12,18 +12,15 @@ use crate::pipe::Pipe;
 /// never-calibrated servo's 0 does.
 pub use osc_servo_abi::table::GearClass;
 
-pub async fn gear_class<P: Pipe>(
-    c: &mut Client<P>,
-    id: Id,
-    d: &Descriptor,
-) -> Result<GearClass, Error> {
-    let f = d
-        .field("gear_class")
-        .ok_or_else(|| Error::Descriptor(format!("no gear_class in {}", d.model)))?;
-    let b = c.read_span(id, f.addr, f.end()).await?;
-    let byte = b
-        .first()
-        .copied()
-        .ok_or_else(|| Error::Descriptor(format!("gear_class in {} is 0 bytes wide", d.model)))?;
-    Ok(GearClass::from_u8(byte))
+impl<P: Pipe> Client<P> {
+    pub async fn gear_class(&mut self, id: Id, d: &Descriptor) -> Result<GearClass, Error> {
+        let f = d
+            .field("gear_class")
+            .ok_or_else(|| Error::Descriptor(format!("no gear_class in {}", d.model)))?;
+        let b = self.read_span(id, f.addr, f.end()).await?;
+        let byte = b.first().copied().ok_or_else(|| {
+            Error::Descriptor(format!("gear_class in {} is 0 bytes wide", d.model))
+        })?;
+        Ok(GearClass::from_u8(byte))
+    }
 }

@@ -12,17 +12,17 @@ use crate::boot::{
     self, BootDevice, BootInfo, Chosen, Device, Image, Progress, Report, ResetFlags, Selected,
     UpdateError, WriteFlags,
 };
-use crate::calib::{self, GearClass};
+use crate::calib::GearClass;
 use crate::client::{Chain, Ping, Reply, StreamReply, TbReply};
-use crate::common::{self, Health, Identity};
+use crate::common::{Health, Identity};
 use crate::cyclic::Cycle;
 use crate::descriptor::Descriptor;
 use crate::error::Error;
-use crate::mgmt::{self, CalTrace, Found, Uid};
+use crate::mgmt::{CalTrace, Found, Uid};
 use crate::pipe::Pipe;
 use crate::pos_lut::{self, PosLut};
 use crate::session::AdapterInfo;
-use crate::store_state::{self, StoreState};
+use crate::store_state::StoreState;
 #[cfg(feature = "instrument")]
 use crate::wire::EdgeDrain;
 
@@ -52,6 +52,10 @@ impl<P: Pipe> Client<P> {
 
     pub fn set_guard(&mut self, guard: Duration) {
         self.0.set_guard(guard);
+    }
+
+    pub fn guard(&self) -> Duration {
+        self.0.guard()
     }
 
     pub fn set_resend(&mut self, on: bool) {
@@ -88,6 +92,14 @@ impl<P: Pipe> Client<P> {
 
     pub fn ping(&mut self, id: Id) -> Result<Ping, Error> {
         block_on(self.0.ping(id))
+    }
+
+    pub fn forget_versions(&mut self) {
+        self.0.forget_versions();
+    }
+
+    pub fn check_layout(&mut self, id: Id) -> Result<(), Error> {
+        block_on(self.0.check_layout(id))
     }
 
     pub fn read(&mut self, id: Id, addr: u16, count: u16) -> Result<Vec<u8>, Error> {
@@ -175,47 +187,47 @@ impl<P: Pipe> Client<P> {
     }
 
     pub fn discover(&mut self) -> Result<Vec<Found>, Error> {
-        block_on(mgmt::discover(&mut self.0))
+        block_on(self.0.discover())
     }
 
     pub fn bus_present(&mut self) -> Result<bool, Error> {
-        block_on(mgmt::bus_present(&mut self.0))
+        block_on(self.0.bus_present())
     }
 
     pub fn find_bus_baud(&mut self) -> Result<Option<BaudRate>, Error> {
-        block_on(mgmt::find_bus_baud(&mut self.0))
+        block_on(self.0.find_bus_baud())
     }
 
     pub fn assign(&mut self, uid: &Uid, new_id: Id) -> Result<(), Error> {
-        block_on(mgmt::assign(&mut self.0, uid, new_id))
+        block_on(self.0.assign(uid, new_id))
     }
 
     pub fn cal(&mut self, trains: u8, gap_us: u16, gaps: u8) -> Result<(), Error> {
-        block_on(mgmt::cal(&mut self.0, trains, gap_us, gaps))
+        block_on(self.0.cal(trains, gap_us, gaps))
     }
 
     pub fn save(&mut self, id: Id) -> Result<(), Error> {
-        block_on(mgmt::save(&mut self.0, id))
+        block_on(self.0.save(id))
     }
 
     pub fn reboot(&mut self, id: Id) -> Result<(), Error> {
-        block_on(mgmt::reboot(&mut self.0, id))
+        block_on(self.0.reboot(id))
     }
 
     pub fn reboot_bootloader(&mut self, id: Id, baud: BaudRate) -> Result<(), Error> {
-        block_on(mgmt::reboot_bootloader(&mut self.0, id, baud))
+        block_on(self.0.reboot_bootloader(id, baud))
     }
 
     pub fn factory(&mut self, id: Id) -> Result<(), Error> {
-        block_on(mgmt::factory(&mut self.0, id))
+        block_on(self.0.factory(id))
     }
 
     pub fn rescue_sweep(&mut self, ids: &[Id]) -> Result<Vec<(Id, bool)>, Error> {
-        block_on(mgmt::rescue_sweep(&mut self.0, ids))
+        block_on(self.0.rescue_sweep(ids))
     }
 
     pub fn set_baud(&mut self, ids: &[Id], rate: BaudRate) -> Result<Vec<(Id, bool)>, Error> {
-        block_on(mgmt::set_baud(&mut self.0, ids, rate))
+        block_on(self.0.set_baud(ids, rate))
     }
 
     pub fn cal_verify(
@@ -225,31 +237,31 @@ impl<P: Pipe> Client<P> {
         gap_us: u16,
         gaps: u8,
     ) -> Result<Vec<CalTrace>, Error> {
-        block_on(mgmt::cal_verify(&mut self.0, ids, trains, gap_us, gaps))
+        block_on(self.0.cal_verify(ids, trains, gap_us, gaps))
     }
 
     pub fn boot_select(&mut self, seed: u8, prefix: &[u8], bits: u8) -> Result<Selected, Error> {
-        block_on(boot::select(&mut self.0, seed, prefix, bits))
+        block_on(self.0.boot_select(seed, prefix, bits))
     }
 
     pub fn boot_discover(&mut self) -> Result<Vec<Vec<u8>>, Error> {
-        block_on(boot::discover(&mut self.0))
+        block_on(self.0.boot_discover())
     }
 
     pub fn boot_info(&mut self) -> Result<BootInfo, Error> {
-        block_on(boot::info(&mut self.0))
+        block_on(self.0.boot_info())
     }
 
     pub fn boot_erase(&mut self, addr: u32, byte_count: u16) -> Result<(), Error> {
-        block_on(boot::erase(&mut self.0, addr, byte_count))
+        block_on(self.0.boot_erase(addr, byte_count))
     }
 
     pub fn boot_write(&mut self, addr: u32, data: &[u8], flags: WriteFlags) -> Result<(), Error> {
-        block_on(boot::write(&mut self.0, addr, data, flags))
+        block_on(self.0.boot_write(addr, data, flags))
     }
 
     pub fn boot_verify(&mut self, app_size: u32) -> Result<u16, Error> {
-        block_on(boot::verify(&mut self.0, app_size))
+        block_on(self.0.boot_verify(app_size))
     }
 
     pub fn boot_reset(
@@ -257,11 +269,11 @@ impl<P: Pipe> Client<P> {
         flags: ResetFlags,
         baud: Option<boot::BaudRate>,
     ) -> Result<(), Error> {
-        block_on(boot::reset(&mut self.0, flags, baud))
+        block_on(self.0.boot_reset(flags, baud))
     }
 
     pub fn boot_reset_all(&mut self) -> Result<(), Error> {
-        block_on(boot::reset_all(&mut self.0))
+        block_on(self.0.boot_reset_all())
     }
 
     pub fn boot_install(
@@ -270,19 +282,19 @@ impl<P: Pipe> Client<P> {
         image: &Image,
         progress: impl FnMut(u32, u32),
     ) -> Result<(), Error> {
-        block_on(boot::install(&mut self.0, uid, image, progress))
+        block_on(self.0.boot_install(uid, image, progress))
     }
 
     pub fn boot_apps(&mut self) -> Result<Vec<(BaudRate, Found)>, Error> {
-        block_on(boot::apps(&mut self.0))
+        block_on(self.0.boot_apps())
     }
 
     pub fn boot_enter(&mut self, rate: BaudRate) -> Result<Vec<Found>, Error> {
-        block_on(boot::enter(&mut self.0, rate))
+        block_on(self.0.boot_enter(rate))
     }
 
     pub fn boot_list(&mut self) -> Result<Vec<BootDevice>, Error> {
-        block_on(boot::list(&mut self.0))
+        block_on(self.0.boot_list())
     }
 
     pub fn boot_confirm(
@@ -291,7 +303,7 @@ impl<P: Pipe> Client<P> {
         installed: &[Vec<u8>],
         version: u16,
     ) -> Result<Vec<Device>, Error> {
-        block_on(boot::confirm(&mut self.0, waiting, installed, version))
+        block_on(self.0.boot_confirm(waiting, installed, version))
     }
 
     pub fn boot_update(
@@ -301,23 +313,23 @@ impl<P: Pipe> Client<P> {
         rate: BaudRate,
         progress: impl FnMut(Progress<'_>),
     ) -> Result<Report, UpdateError> {
-        block_on(boot::update(&mut self.0, image, chosen, rate, progress))
+        block_on(self.0.boot_update(image, chosen, rate, progress))
     }
 
     pub fn identity(&mut self, id: Id) -> Result<Identity, Error> {
-        block_on(common::identity(&mut self.0, id))
+        block_on(self.0.identity(id))
     }
 
     pub fn health(&mut self, id: Id) -> Result<Health, Error> {
-        block_on(common::health(&mut self.0, id))
+        block_on(self.0.health(id))
     }
 
     pub fn clear_counters(&mut self, id: Id) -> Result<(), Error> {
-        block_on(common::clear_counters(&mut self.0, id))
+        block_on(self.0.clear_counters(id))
     }
 
     pub fn sync_response_deadline(&mut self, ids: &[Id], us: u16) -> Result<Vec<(Id, u16)>, Error> {
-        block_on(common::sync_response_deadline(&mut self.0, ids, us))
+        block_on(self.0.sync_response_deadline(ids, us))
     }
 
     pub fn read_span(&mut self, id: Id, lo: u16, hi: u16) -> Result<Vec<u8>, Error> {
@@ -325,42 +337,50 @@ impl<P: Pipe> Client<P> {
     }
 
     pub fn store_state(&mut self, id: Id, d: &Descriptor) -> Result<StoreState, Error> {
-        block_on(store_state::read(&mut self.0, id, d))
+        block_on(self.0.store_state(id, d))
     }
 
     pub fn gear_class(&mut self, id: Id, d: &Descriptor) -> Result<GearClass, Error> {
-        block_on(calib::gear_class(&mut self.0, id, d))
+        block_on(self.0.gear_class(id, d))
     }
 
     /// The position table as the servo holds it (every page FETCHed) and its
     /// state.
     pub fn pos_lut(&mut self, id: Id, d: &Descriptor) -> Result<PosLut, Error> {
-        block_on(pos_lut::read(&mut self.0, id, d))
+        block_on(self.0.pos_lut(id, d))
     }
 
     pub fn pos_lut_state(&mut self, id: Id, d: &Descriptor) -> Result<u8, Error> {
-        block_on(pos_lut::state(&mut self.0, id, d))
+        block_on(self.0.pos_lut_state(id, d))
+    }
+
+    pub fn pos_lut_effective(
+        &mut self,
+        id: Id,
+        d: &Descriptor,
+    ) -> Result<Option<[i16; pos_lut::INTERVALS]>, Error> {
+        block_on(self.0.pos_lut_effective(id, d))
     }
 
     /// STORE, COMMIT and verify a position table; torque must be off.
-    pub fn write_pos_lut(
+    pub fn pos_lut_write(
         &mut self,
         id: Id,
         d: &Descriptor,
         points: &[i16; pos_lut::INTERVALS],
     ) -> Result<(), Error> {
-        block_on(pos_lut::write(&mut self.0, id, d, points))
+        block_on(self.0.pos_lut_write(id, d, points))
     }
 
     /// Back to IDENTITY: an all-zero table STOREd and COMMITted.
-    pub fn clear_pos_lut(&mut self, id: Id, d: &Descriptor) -> Result<(), Error> {
-        block_on(pos_lut::clear(&mut self.0, id, d))
+    pub fn pos_lut_clear(&mut self, id: Id, d: &Descriptor) -> Result<(), Error> {
+        block_on(self.0.pos_lut_clear(id, d))
     }
 
     /// COMMIT the table the servo holds against the stops as they are now;
     /// the `pos_lut_state` after. Torque must be off.
-    pub fn recommit_pos_lut(&mut self, id: Id, d: &Descriptor) -> Result<u8, Error> {
-        block_on(pos_lut::recommit(&mut self.0, id, d))
+    pub fn pos_lut_recommit(&mut self, id: Id, d: &Descriptor) -> Result<u8, Error> {
+        block_on(self.0.pos_lut_recommit(id, d))
     }
 
     pub fn read_profile(&mut self, id: Id, slot: u8) -> Result<Vec<u8>, Error> {
@@ -374,7 +394,7 @@ impl<P: Pipe> Client<P> {
     /// One [`Cycle`] exchange (see `cyclic`): held group writes, COMMIT,
     /// telemetry chain.
     pub fn step(&mut self, cycle: &Cycle, payloads: &[&[u8]]) -> Result<Chain, Error> {
-        block_on(cycle.step(&mut self.0, payloads))
+        block_on(self.0.step(cycle, payloads))
     }
 }
 
@@ -386,6 +406,10 @@ impl<P: Pipe> Client<P> {
 
     pub fn wire_burst(&mut self, frames: &[&[u8]]) -> Result<u32, Error> {
         block_on(self.0.wire_burst(frames))
+    }
+
+    pub fn wire_burst_stream_max(&self) -> usize {
+        self.0.wire_burst_stream_max()
     }
 
     pub fn wire_pulse_low(&mut self, us: u16) -> Result<u32, Error> {

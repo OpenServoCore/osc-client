@@ -99,6 +99,97 @@ impl PosLut {
     }
 }
 
+impl<P: Pipe> Client<P> {
+    /// FETCH every page: the array as the servo holds it, whatever its state.
+    pub async fn pos_lut(&mut self, id: Id, d: &Descriptor) -> Result<PosLut, Error> {
+        let w = Window::resolve(d)?;
+        let mut lut = PosLut {
+            state: state::IDENTITY,
+            points: [0; INTERVALS],
+        };
+        for page in 0..PAGES {
+            let (points, state) = fetch(self, id, &w, page as u8).await?;
+            lut.points[page * PAGE_POINTS..][..PAGE_POINTS].copy_from_slice(&points);
+            lut.state = state;
+        }
+        Ok(lut)
+    }
+
+    pub async fn pos_lut_state(&mut self, id: Id, d: &Descriptor) -> Result<u8, Error> {
+        let w = Window::resolve(d)?;
+        read_state(self, id, &w).await
+    }
+
+    /// The points the kernel applies now: `Some` only while LIVE, read with one
+    /// state read first so a servo at identity costs no page fetches.
+    pub async fn pos_lut_effective(
+        &mut self,
+        id: Id,
+        d: &Descriptor,
+    ) -> Result<Option<[i16; INTERVALS]>, Error> {
+        if self.pos_lut_state(id, d).await? != state::LIVE {
+            return Ok(None);
+        }
+        let lut = self.pos_lut(id, d).await?;
+        Ok(lut.effective().copied())
+    }
+
+    /// STORE every page, COMMIT, then FETCH every page back: the table is LIVE
+    /// (IDENTITY when every point is zero, the servo's rule for a table that
+    /// corrects nothing) and point for point what was sent, or the error says
+    /// why not. Torque must be off, checked here before anything is sent.
+    /// The servo reads unsaved after it until SAVE.
+    pub async fn pos_lut_write(
+        &mut self,
+        id: Id,
+        d: &Descriptor,
+        points: &[i16; INTERVALS],
+    ) -> Result<(), Error> {
+        let w = Window::resolve(d)?;
+        torque_off(self, id, d).await?;
+        for page in 0..PAGES {
+            let k = &points[page * PAGE_POINTS..][..PAGE_POINTS];
+            command(self, id, &w, page as u8, cmd::STORE, Some(k)).await?;
+        }
+        let landed = if points.iter().all(|&k| k == 0) {
+            state::IDENTITY
+        } else {
+            state::LIVE
+        };
+        match commit(self, id, &w).await? {
+            s if s == landed => {}
+            state::LOADING => return Err(Error::Lut(LutError::Pending)),
+            state::REJECT_TORQUE => return Err(Error::Lut(LutError::RejectTorque)),
+            state::REJECT_ENDS => return Err(Error::Lut(LutError::RejectEnds)),
+            state::REJECT_SHAPE => return Err(Error::Lut(LutError::RejectShape)),
+            other => return Err(Error::Lut(LutError::State(other))),
+        }
+        for page in 0..PAGES {
+            let (back, _) = fetch(self, id, &w, page as u8).await?;
+            if back != points[page * PAGE_POINTS..][..PAGE_POINTS] {
+                return Err(Error::Lut(LutError::Readback { page: page as u8 }));
+            }
+        }
+        Ok(())
+    }
+
+    /// Back to IDENTITY: all-zero points STOREd and COMMITted.
+    pub async fn pos_lut_clear(&mut self, id: Id, d: &Descriptor) -> Result<(), Error> {
+        self.pos_lut_write(id, d, &[0; INTERVALS]).await
+    }
+
+    /// COMMIT the array the servo already holds and return `pos_lut_state` after
+    /// it: LIVE, or the REJECT that names why the kernel now runs the
+    /// identity. The servo validates a table only at COMMIT and at boot, so
+    /// after the stops move under a LIVE table (cal) this is what judges it
+    /// against the new stops now instead of the next boot. Torque must be off.
+    pub async fn pos_lut_recommit(&mut self, id: Id, d: &Descriptor) -> Result<u8, Error> {
+        let w = Window::resolve(d)?;
+        torque_off(self, id, d).await?;
+        commit(self, id, &w).await
+    }
+}
+
 /// The window's fields, contiguous so one WRITE carries page, command and
 /// points and one READ returns points and state.
 struct Window<'a> {
@@ -183,11 +274,6 @@ async fn fetch<P: Pipe>(
     Ok((points, b[2 * PAGE_POINTS]))
 }
 
-pub async fn state<P: Pipe>(c: &mut Client<P>, id: Id, d: &Descriptor) -> Result<u8, Error> {
-    let w = Window::resolve(d)?;
-    read_state(c, id, &w).await
-}
-
 async fn read_state<P: Pipe>(c: &mut Client<P>, id: Id, w: &Window<'_>) -> Result<u8, Error> {
     let b = c.read(id, w.state.addr, w.state.width).await?;
     b.first()
@@ -211,35 +297,6 @@ async fn commit<P: Pipe>(c: &mut Client<P>, id: Id, w: &Window<'_>) -> Result<u8
     Ok(s)
 }
 
-/// FETCH every page: the array as the servo holds it, whatever its state.
-pub async fn read<P: Pipe>(c: &mut Client<P>, id: Id, d: &Descriptor) -> Result<PosLut, Error> {
-    let w = Window::resolve(d)?;
-    let mut lut = PosLut {
-        state: state::IDENTITY,
-        points: [0; INTERVALS],
-    };
-    for page in 0..PAGES {
-        let (points, state) = fetch(c, id, &w, page as u8).await?;
-        lut.points[page * PAGE_POINTS..][..PAGE_POINTS].copy_from_slice(&points);
-        lut.state = state;
-    }
-    Ok(lut)
-}
-
-/// The points the kernel applies now: `Some` only while LIVE, read with one
-/// state read first so a servo at identity costs no page fetches.
-pub async fn effective<P: Pipe>(
-    c: &mut Client<P>,
-    id: Id,
-    d: &Descriptor,
-) -> Result<Option<[i16; INTERVALS]>, Error> {
-    if state(c, id, d).await? != state::LIVE {
-        return Ok(None);
-    }
-    let lut = read(c, id, d).await?;
-    Ok(lut.effective().copied())
-}
-
 /// STORE and COMMIT are refused under torque, and from LIVE the refusal
 /// leaves the state standing, so a readback would say nothing: check first.
 async fn torque_off<P: Pipe>(c: &mut Client<P>, id: Id, d: &Descriptor) -> Result<(), Error> {
@@ -251,61 +308,6 @@ async fn torque_off<P: Pipe>(c: &mut Client<P>, id: Id, d: &Descriptor) -> Resul
         return Err(Error::Lut(LutError::TorqueOn));
     }
     Ok(())
-}
-
-/// STORE every page, COMMIT, then FETCH every page back: the table is LIVE
-/// (IDENTITY when every point is zero, the servo's rule for a table that
-/// corrects nothing) and point for point what was sent, or the error says
-/// why not. Torque must be off, checked here before anything is sent.
-/// The servo reads unsaved after it until SAVE.
-pub async fn write<P: Pipe>(
-    c: &mut Client<P>,
-    id: Id,
-    d: &Descriptor,
-    points: &[i16; INTERVALS],
-) -> Result<(), Error> {
-    let w = Window::resolve(d)?;
-    torque_off(c, id, d).await?;
-    for page in 0..PAGES {
-        let k = &points[page * PAGE_POINTS..][..PAGE_POINTS];
-        command(c, id, &w, page as u8, cmd::STORE, Some(k)).await?;
-    }
-    let landed = if points.iter().all(|&k| k == 0) {
-        state::IDENTITY
-    } else {
-        state::LIVE
-    };
-    match commit(c, id, &w).await? {
-        s if s == landed => {}
-        state::LOADING => return Err(Error::Lut(LutError::Pending)),
-        state::REJECT_TORQUE => return Err(Error::Lut(LutError::RejectTorque)),
-        state::REJECT_ENDS => return Err(Error::Lut(LutError::RejectEnds)),
-        state::REJECT_SHAPE => return Err(Error::Lut(LutError::RejectShape)),
-        other => return Err(Error::Lut(LutError::State(other))),
-    }
-    for page in 0..PAGES {
-        let (back, _) = fetch(c, id, &w, page as u8).await?;
-        if back != points[page * PAGE_POINTS..][..PAGE_POINTS] {
-            return Err(Error::Lut(LutError::Readback { page: page as u8 }));
-        }
-    }
-    Ok(())
-}
-
-/// Back to IDENTITY: all-zero points STOREd and COMMITted.
-pub async fn clear<P: Pipe>(c: &mut Client<P>, id: Id, d: &Descriptor) -> Result<(), Error> {
-    write(c, id, d, &[0; INTERVALS]).await
-}
-
-/// COMMIT the array the servo already holds and return `pos_lut_state` after
-/// it: LIVE, or the REJECT that names why the kernel now runs the
-/// identity. The servo validates a table only at COMMIT and at boot, so
-/// after the stops move under a LIVE table (cal) this is what judges it
-/// against the new stops now instead of the next boot. Torque must be off.
-pub async fn recommit<P: Pipe>(c: &mut Client<P>, id: Id, d: &Descriptor) -> Result<u8, Error> {
-    let w = Window::resolve(d)?;
-    torque_off(c, id, d).await?;
-    commit(c, id, &w).await
 }
 
 #[cfg(test)]

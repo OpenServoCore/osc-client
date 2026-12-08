@@ -684,7 +684,7 @@ impl<P: Pipe> Client<P> {
     }
 
     /// The bus controller's UART rate only (SET_BUS in osc mode); servo-first
-    /// ordering is [`crate::mgmt::set_baud`]'s job.
+    /// ordering is [`Self::set_baud`]'s job.
     pub async fn bus_baud(&mut self, rate: BaudRate) -> Result<(), Error> {
         self.set_bus(BusMode::Osc, rate.as_hz()).await
     }

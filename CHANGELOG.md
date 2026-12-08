@@ -4,7 +4,7 @@
 
 The first release.
 
-- `Client`, the async client over a `pipe::Pipe`, and `blocking::Client`, which wraps every call for synchronous programs. The client sends one request at a time, and a guard of 2 seconds by default (`DEFAULT_GUARD`) catches a dead adapter.
+- `Client`, the async client over a `pipe::Pipe`, and `blocking::Client`, which wraps every call for synchronous programs. Every operation is a method of the client, and the two clients have the same methods with the same arguments. The modules hold the types of each area. The client sends one request at a time, and a guard of 2 seconds by default (`DEFAULT_GUARD`) catches a dead adapter.
 - `session`: requests and response records of the OSC adapter protocol, version 1, over the [osc-adapter-protocol](https://github.com/OpenServoCore/osc-adapter-protocol) crate, which `protocol` re-exports. `connect` refuses an adapter of another protocol version and names both versions. `enter_bootloader`, also in `blocking`, hands an adapter of any version to its bootloader through the stable core alone.
 - The OSC protocol calls: ping, read, write (also held and with no reply), the group reads and writes, COMMIT, profile reads and the raw exchange.
 - `mgmt`: discovery by UID, ASSIGN, the bus rate search, the fleet baud change, the rescue sweep, CAL with its readback, SAVE, REBOOT and FACTORY.
@@ -12,7 +12,7 @@ The first release.
 - `common`: the identity and health views of the common register blocks, and the table layout check, which answers `Error::Layout` for a servo of another layout.
 - `descriptor`: parsing, selection and value coding of descriptor JSON that the caller supplies.
 - `store_state`, `calib` and `pos_lut`: the stored state and refused modes, the gear class, and the position table read and write.
-- `cyclic`: `Cycle`, the hot loop of held group writes, one COMMIT and a telemetry group read.
+- `cyclic`: `Cycle`, the hot loop of held group writes, one COMMIT and a telemetry group read, which `Client::step` runs.
 - `pipe::Pipe`, the transport, with the carrier contract a transport meets. The USB pipes match the adapter by its vendor and product IDs and its interface class `ff/4f/00`.
 - `Error`, by the layer that produced it: the pipe, the client's refusal of an input before any byte is sent (`Invalid`), the adapter protocol (`LinkError`, with `Version` for an adapter of another protocol version), a reply of another shape than the call expects (`UnexpectedReply`), the timeout, the servo's result code, tinyboot, the descriptor, the position table, the install and the table layout.
 - The errors and the results the library builds are `#[non_exhaustive]`. `BootInfo`, `TbReply`, `StoreState` and `boot::Report` implement `Default`, and `boot::Device::new` builds a device, so a program can build one by hand.

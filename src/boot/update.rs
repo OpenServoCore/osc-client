@@ -1,8 +1,10 @@
 //! The firmware update session: every roster servo waits in its bootloader
 //! for the whole session (adapter-protocol sec 6), and one broadcast reset ends it, so
-//! no servo that left its app hears a tinyboot byte after it. [`update`] composes the steps
-//! a bench can also run one at a time: [`enter`], [`list`],
-//! [`super::install`], [`super::reset_all`], [`confirm`].
+//! no servo that left its app hears a tinyboot byte after it.
+//! [`Client::boot_update`] composes the steps a bench can also run one at a
+//! time: [`Client::boot_enter`], [`Client::boot_list`],
+//! [`Client::boot_install`], [`Client::boot_reset_all`],
+//! [`Client::boot_confirm`].
 
 use std::fmt;
 use std::time::Duration;
@@ -13,9 +15,8 @@ use osc_servo_abi::baud::BaudRate;
 
 use super::{BootInfo, CRC_NS_PER_BYTE, Image, MARGIN};
 use crate::client::Client;
-use crate::common;
 use crate::error::{Error, Invalid, LinkError};
-use crate::mgmt::{self, Found};
+use crate::mgmt::Found;
 use crate::pipe::Pipe;
 
 /// The bootloader's id is the chip's 96-bit ESIG, the osc UID's first 12
@@ -35,7 +36,7 @@ const BRINGUP_NS: u64 = 65_000_000;
 #[non_exhaustive]
 pub enum Phase {
     /// The roster walk and every roster servo to its bootloader
-    /// ([`enter`]).
+    /// ([`Client::boot_enter`]).
     Enter,
     /// The bootloader walk.
     Walk,
@@ -78,7 +79,7 @@ pub enum Fate {
     Missing,
     /// Reached its bootloader but is not on the roster after the session.
     NotBack,
-    /// A bootloader off the roster, left as it was: [`update`] installs
+    /// A bootloader off the roster, left as it was: [`Client::boot_update`] installs
     /// roster servos only.
     Waiting,
 }
@@ -139,94 +140,126 @@ fn sweep_rates() -> Vec<BaudRate> {
     rates
 }
 
-/// Every app on the wire and the rate it answered at: a root ENUM probe at
-/// each catalog rate and the rescue rate, the roster walk only where one
-/// answers.
-/// The bus starts and ends in osc mode at its current rate.
-pub async fn apps<P: Pipe>(c: &mut Client<P>) -> Result<Vec<(BaudRate, Found)>, Error> {
-    osc_mode(c)?;
-    let start = c.info().bps;
-    let mut out = Vec::new();
-    let r = sweep(c, &mut out).await;
-    let back = c.set_bus(BusMode::Osc, start).await;
-    r.and(back).map(|()| out)
+impl<P: Pipe> Client<P> {
+    /// Every app on the wire and the rate it answered at: a root ENUM probe at
+    /// each catalog rate and the rescue rate, the roster walk only where one
+    /// answers.
+    /// The bus starts and ends in osc mode at its current rate.
+    pub async fn boot_apps(&mut self) -> Result<Vec<(BaudRate, Found)>, Error> {
+        osc_mode(self)?;
+        let start = self.info().bps;
+        let mut out = Vec::new();
+        let r = sweep(self, &mut out).await;
+        let back = self.set_bus(BusMode::Osc, start).await;
+        r.and(back).map(|()| out)
+    }
+
+    /// The roster at the bus rate, each servo sent to its bootloader at `rate`
+    /// (an osc rate). A REBOOT that does not land leaves its servo in its
+    /// app, which the bootloader walk then misses. The bus must be in osc mode
+    /// and stays there.
+    pub async fn boot_enter(&mut self, rate: BaudRate) -> Result<Vec<Found>, Error> {
+        osc_mode(self)?;
+        let roster = self.discover().await?;
+        for f in &roster {
+            reboot(self, f.id, rate).await?;
+        }
+        Ok(roster)
+    }
+
+    /// The bootloader walk and each device's Info, selected by full id. The bus
+    /// must be in tinyboot mode.
+    pub async fn boot_list(&mut self) -> Result<Vec<BootDevice>, Error> {
+        let mut out = Vec::new();
+        for uid in self.boot_discover().await? {
+            super::select_one(self, &uid).await?;
+            let info = self.boot_info().await?;
+            out.push(BootDevice { uid, info });
+        }
+        Ok(out)
+    }
+
+    /// After a reset to the apps: wait for them to come up, walk the roster
+    /// again at the bus rate and judge each of `waiting`, the roster servos
+    /// that reached their bootloader. One absent is [`Fate::NotBack`]; one whose
+    /// tinyboot id is in `installed` has its version checked against
+    /// `version`; any other is back unchanged and left out. The bus must be in
+    /// osc mode.
+    pub async fn boot_confirm(
+        &mut self,
+        waiting: &[Found],
+        installed: &[Vec<u8>],
+        version: u16,
+    ) -> Result<Vec<Device>, Error> {
+        self.pause(APP_UP).await;
+        let after = self.discover().await?;
+        let mut out = Vec::new();
+        for f in waiting {
+            let uid = chip_uid(f);
+            let fate = match after.iter().find(|g| chip_uid(g) == uid) {
+                None => Fate::NotBack,
+                Some(g) if installed.iter().any(|u| u == uid) => {
+                    version_fate(self, &after, g, version).await?
+                }
+                Some(_) => continue,
+            };
+            out.push(device(uid, Some(f.id), fate));
+        }
+        Ok(out)
+    }
+
+    /// Install `image` on the `chosen` roster servos in one session with the
+    /// whole fleet in its bootloader at `rate` (an osc rate, not
+    /// [`super::BaudRate`]). Bootloaders off the roster are reported and left
+    /// alone. The bus starts and ends in osc mode at its current rate.
+    /// Per-device failures land in the [`Report`]. `Err` is the adapter session
+    /// itself, after one try to return the bus to osc mode, and carries the
+    /// report up to the stop ([`UpdateError`] names the way to finish).
+    pub async fn boot_update(
+        &mut self,
+        image: &Image,
+        chosen: &Chosen,
+        rate: BaudRate,
+        mut progress: impl FnMut(Progress<'_>),
+    ) -> Result<Report, UpdateError> {
+        let mut judged = Judged::default();
+        if let Err(error) = osc_mode(self) {
+            return Err(judged.stopped(error));
+        }
+        let fleet = self.info().bps;
+        match session(self, image, chosen, rate, fleet, &mut progress, &mut judged).await {
+            Ok(()) => Ok(Report {
+                devices: judged.devices,
+            }),
+            Err(error) => {
+                let _ = self.set_bus(BusMode::Osc, fleet).await;
+                Err(judged.stopped(error))
+            }
+        }
+    }
 }
 
 async fn sweep<P: Pipe>(c: &mut Client<P>, out: &mut Vec<(BaudRate, Found)>) -> Result<(), Error> {
     for rate in sweep_rates() {
         c.bus_baud(rate).await?;
-        if mgmt::bus_present(c).await? {
-            out.extend(mgmt::discover(c).await?.into_iter().map(|f| (rate, f)));
+        if c.bus_present().await? {
+            out.extend(c.discover().await?.into_iter().map(|f| (rate, f)));
         }
     }
     Ok(())
 }
 
-/// The roster at the bus rate, each servo sent to its bootloader at `rate`
-/// (an osc rate). A REBOOT that does not land leaves its servo in its
-/// app, which the bootloader walk then misses. The bus must be in osc mode
-/// and stays there.
-pub async fn enter<P: Pipe>(c: &mut Client<P>, rate: BaudRate) -> Result<Vec<Found>, Error> {
-    osc_mode(c)?;
-    let roster = mgmt::discover(c).await?;
-    for f in &roster {
-        reboot(c, f.id, rate).await?;
-    }
-    Ok(roster)
-}
-
-/// The bootloader walk and each device's Info, selected by full id. The bus
-/// must be in tinyboot mode.
-pub async fn list<P: Pipe>(c: &mut Client<P>) -> Result<Vec<BootDevice>, Error> {
-    let mut out = Vec::new();
-    for uid in super::discover(c).await? {
-        super::select_one(c, &uid).await?;
-        let info = super::info(c).await?;
-        out.push(BootDevice { uid, info });
-    }
-    Ok(out)
-}
-
-/// After a reset to the apps: wait for them to come up, walk the roster
-/// again at the bus rate and judge each of `waiting`, the roster servos
-/// that reached their bootloader. One absent is [`Fate::NotBack`]; one whose
-/// tinyboot id is in `installed` has its version checked against
-/// `version`; any other is back unchanged and left out. The bus must be in
-/// osc mode.
-pub async fn confirm<P: Pipe>(
-    c: &mut Client<P>,
-    waiting: &[Found],
-    installed: &[Vec<u8>],
-    version: u16,
-) -> Result<Vec<Device>, Error> {
-    c.pause(APP_UP).await;
-    let after = mgmt::discover(c).await?;
-    let mut out = Vec::new();
-    for f in waiting {
-        let uid = chip_uid(f);
-        let fate = match after.iter().find(|g| chip_uid(g) == uid) {
-            None => Fate::NotBack,
-            Some(g) if installed.iter().any(|u| u == uid) => {
-                version_fate(c, &after, g, version).await?
-            }
-            Some(_) => continue,
-        };
-        out.push(device(uid, Some(f.id), fate));
-    }
-    Ok(out)
-}
-
-/// An [`update`] that the adapter session stopped: the report of the
-/// devices judged up to the stop, and the error that stopped it.
+/// A [`Client::boot_update`] that the adapter session stopped: the report
+/// of the devices judged up to the stop, and the error that stopped it.
 ///
 /// A stop before the reset leaves every roster servo that took its REBOOT
-/// waiting in its bootloader, and another [`update`] does not reach them:
-/// its roster walk finds no app. The steps finish the job: `set_bus` to
-/// tinyboot at the session's rate, [`list`] the waiting bootloaders,
-/// [`super::install`] the image on each one the report does not name as
-/// installed, then [`super::reset_all`] and `set_bus` back to osc. When
-/// [`list`] finds no bootloader, the reset went out and only [`confirm`] is
-/// left.
+/// waiting in its bootloader, and another update does not reach them: its
+/// roster walk finds no app. The steps finish the job: `set_bus` to
+/// tinyboot at the session's rate, [`Client::boot_list`] the waiting
+/// bootloaders, [`Client::boot_install`] the image on each one the report
+/// does not name as installed, then [`Client::boot_reset_all`] and
+/// `set_bus` back to osc. When [`Client::boot_list`] finds no bootloader,
+/// the reset went out and only [`Client::boot_confirm`] is left.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct UpdateError {
@@ -251,36 +284,6 @@ impl fmt::Display for UpdateError {
 impl std::error::Error for UpdateError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.error)
-    }
-}
-
-/// Install `image` on the `chosen` roster servos in one session with the
-/// whole fleet in its bootloader at `rate` (an osc rate, not
-/// [`super::BaudRate`]). Bootloaders off the roster are reported and left
-/// alone. The bus starts and ends in osc mode at its current rate.
-/// Per-device failures land in the [`Report`]. `Err` is the adapter session
-/// itself, after one try to return the bus to osc mode, and carries the
-/// report up to the stop ([`UpdateError`] names the way to finish).
-pub async fn update<P: Pipe>(
-    c: &mut Client<P>,
-    image: &Image,
-    chosen: &Chosen,
-    rate: BaudRate,
-    mut progress: impl FnMut(Progress<'_>),
-) -> Result<Report, UpdateError> {
-    let mut judged = Judged::default();
-    if let Err(error) = osc_mode(c) {
-        return Err(judged.stopped(error));
-    }
-    let fleet = c.info().bps;
-    match session(c, image, chosen, rate, fleet, &mut progress, &mut judged).await {
-        Ok(()) => Ok(Report {
-            devices: judged.devices,
-        }),
-        Err(error) => {
-            let _ = c.set_bus(BusMode::Osc, fleet).await;
-            Err(judged.stopped(error))
-        }
     }
 }
 
@@ -317,7 +320,7 @@ async fn session<P: Pipe>(
 ) -> Result<(), Error> {
     let Judged { devices, installed } = judged;
     progress(Progress::Phase(Phase::Enter));
-    let waiting = enter(c, rate).await?;
+    let waiting = c.boot_enter(rate).await?;
     if let Chosen::Ids(ids) = chosen {
         for (i, &id) in ids.iter().enumerate() {
             if !ids[..i].contains(&id) && !waiting.iter().any(|f| f.id == id) {
@@ -328,7 +331,7 @@ async fn session<P: Pipe>(
 
     c.set_bus(BusMode::Tinyboot, rate.as_hz()).await?;
     progress(Progress::Phase(Phase::Walk));
-    let walk = super::discover(c).await?;
+    let walk = c.boot_discover().await?;
     // Roster servos the walk missed or whose install failed: already judged.
     let mut done: Vec<&[u8]> = Vec::new();
     for f in &waiting {
@@ -356,7 +359,7 @@ async fn session<P: Pipe>(
                 total,
             })
         };
-        match super::install(c, uid, image, bytes).await {
+        match c.boot_install(uid, image, bytes).await {
             Ok(()) => installed.push((uid.to_vec(), f.id)),
             Err(e) if per_device(&e) => {
                 done.push(uid);
@@ -370,7 +373,7 @@ async fn session<P: Pipe>(
     }
 
     progress(Progress::Phase(Phase::Reset));
-    super::reset_all(c).await?;
+    c.boot_reset_all().await?;
     c.set_bus(BusMode::Osc, fleet).await?;
 
     progress(Progress::Phase(Phase::Confirm));
@@ -380,7 +383,7 @@ async fn session<P: Pipe>(
         .copied()
         .collect();
     let uids: Vec<Vec<u8>> = installed.iter().map(|(uid, _)| uid.clone()).collect();
-    devices.extend(confirm(c, &back, &uids, image.version()).await?);
+    devices.extend(c.boot_confirm(&back, &uids, image.version()).await?);
     installed.clear();
     Ok(())
 }
@@ -414,7 +417,7 @@ fn per_device(e: &Error) -> bool {
 
 /// A REBOOT whose ack is lost may still have landed: the ping decides.
 async fn reboot<P: Pipe>(c: &mut Client<P>, id: Id, rate: BaudRate) -> Result<(), Error> {
-    match mgmt::reboot_bootloader(c, id, rate).await {
+    match c.reboot_bootloader(id, rate).await {
         Err(e) if !per_device(&e) => Err(e),
         _ => Ok(()),
     }
@@ -431,7 +434,7 @@ async fn version_fate<P: Pipe>(
     if after.iter().filter(|g| g.id == f.id).count() > 1 {
         return Ok(Fate::Unconfirmed(None));
     }
-    Ok(match common::identity(c, f.id).await {
+    Ok(match c.identity(f.id).await {
         Ok(i) if i.fw == version => Fate::Confirmed,
         Ok(i) => Fate::Unconfirmed(Some(i.fw)),
         Err(e) if per_device(&e) => Fate::Unconfirmed(None),
