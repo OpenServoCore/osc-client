@@ -13,6 +13,9 @@ use crate::pipe::Pipe;
 pub use osc_servo_abi::table::GearClass;
 
 impl<P: Pipe> Client<P> {
+    /// Reads the gear class of `id` at the `gear_class` field of `d`. A
+    /// descriptor without that field is [`Error::Descriptor`], and nothing is
+    /// sent.
     pub async fn gear_class(&mut self, id: Id, d: &Descriptor) -> Result<GearClass, Error> {
         let f = d
             .field("gear_class")

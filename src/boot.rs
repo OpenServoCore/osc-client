@@ -31,6 +31,7 @@ use crate::pipe::Pipe;
 pub struct BootUid(pub Vec<u8>);
 
 impl BootUid {
+    /// The id bytes, least significant first.
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
@@ -62,7 +63,9 @@ impl fmt::Debug for BootUid {
 /// answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selected {
+    /// The id of each clean reply.
     pub ids: Vec<BootUid>,
+    /// Received bytes that formed no clean reply.
     pub garble: u16,
 }
 
@@ -71,27 +74,32 @@ pub struct Selected {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct BootInfo {
-    /// App region capacity, bytes.
+    /// The app region's capacity in bytes.
     pub capacity: u32,
+    /// The erase page size in bytes.
     pub erase_size: u16,
-    /// Packed 5.5.6 (`tinyboot_protocol::unpack_version`), `0xFFFF` none.
+    /// The bootloader's version, packed 5.5.6 ([`unpack_version`]), `0xFFFF`
+    /// for none.
     pub boot_version: u16,
+    /// The app's version, packed as `boot_version`, `0xFFFF` for none.
     pub app_version: u16,
-    /// 0 bootloader, 1 app.
+    /// 0 for the bootloader, 1 for the app.
     pub mode: u8,
-    /// Stored [`TbBaudRate`] index, `0xFF` the build default.
+    /// The stored [`TbBaudRate`] index, `0xFF` for the build default.
     pub boot_baud: u8,
+    /// The bootloader's compatibility key. `tinyboot_protocol::COMPAT_UNSET`
+    /// takes any image.
     pub compat: u32,
     /// Largest request payload the device accepts.
     pub max_payload: u16,
 }
 
 impl<P: Pipe> Client<P> {
-    /// Select every device whose id starts with the first `bits` bits of
-    /// `prefix` (bit `k` is `prefix[k / 8] >> (k % 8) & 1`) and deselect the
+    /// Selects every device whose id starts with the first `bits` bits of
+    /// `prefix` (bit `k` is `prefix[k / 8] >> (k % 8) & 1`) and deselects the
     /// rest. Each selected device answers with its id after a slot drawn from
-    /// `seed`. A `prefix` shorter than `bits` is refused unsent as
-    /// [`Invalid::Mismatch`].
+    /// `seed`. A `prefix` shorter than `bits` is [`Invalid::Mismatch`], and
+    /// nothing is sent.
     pub async fn boot_select(
         &mut self,
         seed: u8,
@@ -110,15 +118,16 @@ impl<P: Pipe> Client<P> {
         selected(r)
     }
 
-    /// Every device's id, sorted bytewise as sent: a depth-first walk of
-    /// `select` prefixes that splits wherever more than one device answers. A
-    /// lone reply short of its whole id is confirmed by both one-bit children
-    /// (protocol sec 8.2): the device answers alone under its own and nothing
-    /// answers under the other, else the prefix splits. On a clean bus it
-    /// costs `3S + 2 + 2N - 3W` probes for `N` devices, `S` the prefixes two
-    /// or more ids share, `W` the ids found by their whole length, which need
-    /// no confirm. The walk leaves the selection to its last probe: select
-    /// by full id before any other command.
+    /// Finds every device's id, sorted bytewise as sent, with a depth-first
+    /// walk of `select` prefixes that splits wherever more than one device
+    /// answers. A lone reply short of its whole id is confirmed by both
+    /// one-bit children (protocol sec 8.2). The device answers alone under
+    /// its own, and nothing answers under the other, or else the prefix
+    /// splits.
+    /// On a clean bus it costs `3S + 2 + 2N - 3W` probes for `N` devices, `S`
+    /// the prefixes two or more ids share, `W` the ids found by their whole
+    /// length, which need no confirm. The walk leaves the selection to its
+    /// last probe, so a caller selects by full id before any other command.
     pub async fn boot_discover(&mut self) -> Result<Vec<BootUid>, Error> {
         const FULL: u8 = (MAX_UID * 8) as u8;
         const FULL_DEPTH_RETRIES: usize = 3;
@@ -176,23 +185,26 @@ impl<P: Pipe> Client<P> {
         Ok(found)
     }
 
+    /// Reads the Info of the selected device.
     pub async fn boot_info(&mut self) -> Result<BootInfo, Error> {
         let window = info_window(self.info().bps);
         let f = one(self, window, Cmd::Info, 0, 0, &[]).await?;
         info_from(check(&f, Cmd::Info, 0)?)
     }
 
-    /// Erase `byte_count` bytes from app offset `addr`, both whole erase pages
-    /// ([`BootInfo::erase_size`]). The first erase starts an update.
+    /// Erases `byte_count` bytes from app offset `addr` on the selected
+    /// device. Both are whole erase pages ([`BootInfo::erase_size`]). The
+    /// first erase starts an update.
     pub async fn boot_erase(&mut self, addr: u32, byte_count: u16) -> Result<(), Error> {
         let window = erase_window(self.info().bps, byte_count);
         let f = one(self, window, Cmd::Erase, addr, 0, &byte_count.to_le_bytes()).await?;
         check(&f, Cmd::Erase, addr).map(drop)
     }
 
-    /// Write `data` at app offset `addr`: a region's first write page-aligned,
-    /// each next one where the last ended. [`WriteFlags::FLUSH`] on a region's
-    /// last write commits its partial page.
+    /// Writes `data` at app offset `addr` on the selected device. A region's
+    /// first write starts on a page, and each next one where the last ended.
+    /// [`WriteFlags::FLUSH`] on a region's last write commits its partial
+    /// page.
     pub async fn boot_write(
         &mut self,
         addr: u32,
@@ -204,17 +216,19 @@ impl<P: Pipe> Client<P> {
         check(&f, Cmd::Write, addr).map(drop)
     }
 
-    /// The CRC-16 of the app region's first `app_size` bytes; the device
-    /// stores it with the size and moves to validating.
+    /// Returns the CRC-16 of the first `app_size` bytes of the selected
+    /// device's app region. The device stores it with the size and moves to
+    /// validating.
     pub async fn boot_verify(&mut self, app_size: u32) -> Result<u16, Error> {
         let window = verify_window(self.info().bps, app_size);
         let f = one(self, window, Cmd::Verify, app_size, 0, &[]).await?;
         crc_from(check(&f, Cmd::Verify, app_size)?)
     }
 
-    /// Reset to the bootloader under [`ResetFlags::BOOTLOADER`], else to the
-    /// app (refused mid-update). `Some(baud)` is stored as the bootloader's
-    /// rate first; the reply still leaves at the current one.
+    /// Resets the selected device to the bootloader under
+    /// [`ResetFlags::BOOTLOADER`], else to the app, which the device refuses
+    /// in the middle of an update. `Some(baud)` is stored as the bootloader's
+    /// rate first, and the reply still leaves at the current one.
     pub async fn boot_reset(
         &mut self,
         flags: ResetFlags,
@@ -229,9 +243,10 @@ impl<P: Pipe> Client<P> {
         check(&f, Cmd::Reset, addr).map(drop)
     }
 
-    /// Select every device, then reset them all to the app at once, so no app
-    /// hears a tinyboot byte after its own reset. The replies collide and none
-    /// is read. A device mid-update or with no app refuses and keeps waiting
+    /// Selects every device, then resets them all to the app at once, so no
+    /// app hears a tinyboot byte after its own reset. The replies collide,
+    /// and none is read, so a refusal is not reported. A device in the middle
+    /// of an update, or one with no app, refuses and keeps waiting
     /// (tinyboot-core 0.6.2).
     pub async fn boot_reset_all(&mut self) -> Result<(), Error> {
         let bps = self.info().bps;
@@ -246,11 +261,13 @@ impl<P: Pipe> Client<P> {
             .map(drop)
     }
 
-    /// Install `image` on the waiting device whose full id is `uid`: select
-    /// it, refuse a foreign or oversized image before any erase, erase the
-    /// pages the image covers, write, verify. No reset and no retry: the
-    /// session owns both. `progress(written, total)` runs after each acked
-    /// write, in image bytes. The selection is left on `uid`.
+    /// Installs `image` on the waiting device whose full id is `uid`. It
+    /// selects the device, refuses an image of another compatibility key or
+    /// one too large before any erase, erases the pages the image covers,
+    /// writes and verifies. A device whose key is unset takes any image. It sends no
+    /// reset and does not retry ([`Self::boot_update`] does both).
+    /// `progress(written, total)` runs after each acknowledged write, in
+    /// image bytes. The selection is left on `uid`.
     pub async fn boot_install(
         &mut self,
         uid: &BootUid,
@@ -363,6 +380,8 @@ pub struct Image {
 const TAIL: usize = 6;
 
 impl Image {
+    /// Takes the bytes of a `.bin` file and reads the tail. Refuses an ELF
+    /// file, and a length that cannot hold the tail at a word.
     pub fn parse(bytes: Vec<u8>) -> Result<Image, ImageError> {
         let n = bytes.len();
         if bytes.starts_with(b"\x7FELF") {
@@ -386,30 +405,36 @@ impl Image {
         })
     }
 
+    /// The image bytes.
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
 
+    /// The image's compatibility key, from its tail.
     pub fn compat(&self) -> u32 {
         self.compat
     }
 
-    /// Packed 5.5.6 (`tinyboot_protocol::unpack_version`).
+    /// The image's version from its tail, packed 5.5.6 ([`unpack_version`]).
     pub fn version(&self) -> u16 {
         self.version
     }
 }
 
+/// Why [`Image::parse`] refused a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ImageError {
     /// An ELF file: the `.bin` objcopy makes from it is the image.
     Elf,
+    /// Shorter than the 6-byte tail.
     TooShort {
+        /// The file length.
         len: usize,
     },
     /// Not 2 bytes past a word, so no tinyboot tail.
     Misaligned {
+        /// The file length.
         len: usize,
     },
 }
@@ -437,16 +462,26 @@ pub enum InstallError {
     /// No clean `select` reply carrying the id: nobody answered, or the
     /// reply was garbled.
     NoDevice,
+    /// The image's compatibility key is not the device's. Nothing was
+    /// erased.
     Incompatible {
+        /// The image's key.
         image: u32,
+        /// The device's key.
         device: u32,
     },
+    /// The image does not fit the device's app region. Nothing was erased.
     TooLarge {
+        /// The image size in bytes.
         size: u32,
+        /// The app region's capacity in bytes.
         capacity: u32,
     },
+    /// The device's CRC of what it stored is not the image's.
     CrcMismatch {
+        /// The image's CRC.
         image: u16,
+        /// The device's CRC.
         device: u16,
     },
 }

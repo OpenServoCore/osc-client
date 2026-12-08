@@ -30,34 +30,41 @@ use crate::pipe::Pipe;
 /// Line level after a captured edge: `Low` is a falling edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
+    /// The line went low.
     Low,
+    /// The line went high.
     High,
 }
 
-/// One captured wire edge in the engine tick domain
-/// ([`Client::ticks`] converts spans).
+/// One captured wire edge, in adapter ticks ([`Client::ticks`] converts a
+/// span).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireEdge {
+    /// The adapter tick of the edge.
     pub tick: u32,
+    /// The line level after the edge.
     pub level: Level,
 }
 
-/// One edge drain, time-ordered across both polarities.
+/// One edge drain, in time order across both polarities.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeDrain {
+    /// The edges, oldest first.
     pub edges: Vec<WireEdge>,
-    /// A capture ring lapped undrained since the last reset: ticks before
-    /// this drain are untrustworthy. Sticky until [`Client::reset_capture`].
+    /// A capture buffer lapped before it was drained, since the last reset,
+    /// so the ticks before this drain cannot be trusted. It stays set until
+    /// [`Client::reset_capture`].
     pub overflow: bool,
-    /// The 32-bit engine tick at the drain (the unwrap's anchor floor).
+    /// The 32-bit adapter tick at the drain.
     pub now: u32,
 }
 
 impl<P: Pipe> Client<P> {
-    /// One law break plus `bytes` verbatim: no validation, any shape but
-    /// empty. An empty `bytes` is [`Invalid::Empty`] and not sent: a bare
-    /// break never raises TC, so the engine would wedge on it.
-    /// Returns the wire-release tick.
+    /// Sends one law break and then `bytes` as they are, with no check of
+    /// their shape, and returns the adapter tick at which it released the
+    /// wire. An empty `bytes` is [`Invalid::Empty`] and is not sent. The
+    /// UART never reports the end of a bare break, so the adapter would hang
+    /// on it.
     pub async fn wire_send(&mut self, bytes: &[u8]) -> Result<u32, Error> {
         if bytes.is_empty() {
             return Err(Invalid::Empty.into());
@@ -65,11 +72,12 @@ impl<P: Pipe> Client<P> {
         self.await_release(&Request::WireSend { bytes }).await
     }
 
-    /// Break-framed frames back-to-back at bus pace (inter-frame gap under
-    /// a character time). Frames must each be 1..=255 bytes and the train
-    /// must fit [`Client::wire_burst_stream_max`]: the length-prefix format
-    /// cannot carry more and an over-long request is a framing breach, so
-    /// that much is checked here; everything else the adapter validates.
+    /// Sends `frames` back to back, each after a break, with less than a
+    /// character time between them, and returns the release tick. Each frame
+    /// is 1 to 255 bytes, and the train fits
+    /// [`Client::wire_burst_stream_max`]. The client checks that much,
+    /// because the length prefix cannot carry more and a request too long is
+    /// a framing breach. The adapter checks the rest.
     pub async fn wire_burst(&mut self, frames: &[&[u8]]) -> Result<u32, Error> {
         let mut stream = Vec::new();
         for f in frames {
@@ -96,18 +104,20 @@ impl<P: Pipe> Client<P> {
         (self.info().max_request as usize).saturating_sub(HEADER)
     }
 
-    /// Hold the wire dominant-low for `us`, any width. On a powered fleet a
-    /// pulse of 250 us or more can switch a servo to the rescue baud, and
-    /// one of 800 us or more switches every servo (protocol sec 8.1).
+    /// Holds the wire low for `us` microseconds, any width, and returns the
+    /// release tick. A pulse of 250 us or more can switch a servo to the
+    /// rescue rate, and one of 800 us or more switches every servo (protocol
+    /// sec 8.1).
     pub async fn wire_pulse_low(&mut self, us: u16) -> Result<u32, Error> {
         self.await_release(&Request::WirePulse { us }).await
     }
 
-    /// `announce` as a break-framed frame, then `breaks` bare law breaks
-    /// spaced `gap_us` apart on the adapter's crystal grid. The gap is
-    /// deliberately decoupled from the announce payload: a lying CAL
-    /// announce injects a known clock-offset reading (protocol sec 8.3
-    /// trains through the engine always pace what they announce).
+    /// Sends `announce` as one frame after a break, then `breaks` bare law
+    /// breaks `gap_us` apart by the adapter's crystal, and returns the
+    /// release tick. The gap does not have to match what `announce` says. A
+    /// CAL announce that names another gap gives the servos a known clock
+    /// error to measure. A CAL through [`Client::cal`] always spaces its
+    /// train as it announces (protocol sec 8.3).
     pub async fn wire_train(
         &mut self,
         announce: &[u8],
@@ -122,15 +132,15 @@ impl<P: Pipe> Client<P> {
         .await
     }
 
-    /// Arbitrary bus controller UART rate, raw bps: off-catalog divisors
-    /// allowed (the trim suite's host-detune probe). Catalog rate changes
-    /// belong to [`Client::bus_baud`].
+    /// Sets the adapter's bus rate to any `bps`, osc rate or not, to test
+    /// the servos against a host clock that is off. [`Client::bus_baud`] sets
+    /// an osc rate.
     pub async fn wire_baud(&mut self, bps: u32) -> Result<(), Error> {
         self.request_empty(&Request::WireBaud { bps }).await
     }
 
-    /// One capture drain (up to the adapter's per-polarity cap; loop until
-    /// empty to exhaust a backlog).
+    /// Drains the captured edges, up to the adapter's limit per polarity.
+    /// A caller drains until the result is empty to clear a backlog.
     pub async fn drain_edges(&mut self) -> Result<EdgeDrain, Error> {
         let result = self
             .request_done(&Request::EdgeDrain { max: u8::MAX })
@@ -138,16 +148,16 @@ impl<P: Pipe> Client<P> {
         decode_drain(&mut self.anchor, &result).ok_or(Error::Link(LinkError::Malformed))
     }
 
-    /// Drop undrained captures and the sticky overflow flag.
+    /// Drops the edges not yet drained and clears the overflow flag.
     pub async fn reset_capture(&mut self) -> Result<(), Error> {
         self.request_empty(&Request::CaptureReset).await?;
         self.anchor = EdgeAnchor::default();
         Ok(())
     }
 
-    /// Make the adapter's firmware panic (adapter-protocol sec 9.3). Nothing answers the
-    /// request: the adapter resets and leaves USB, and this client's
-    /// session ends. A new connection reads the panic's crash fields in
+    /// Makes the adapter's firmware panic (adapter-protocol sec 9.3).
+    /// Nothing answers the request. The adapter resets and leaves USB, and
+    /// the session ends. A new connection reads the panic's crash fields in
     /// INFO.
     pub async fn panic_adapter(&mut self) -> Result<(), Error> {
         let mut out = Vec::new();
