@@ -9,6 +9,7 @@
 //! a coarse pipe guard that catches an unplugged adapter.
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod blocking;

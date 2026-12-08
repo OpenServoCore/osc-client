@@ -144,9 +144,9 @@ fn pick<T>(
 
 fn claim(device: nusb::Device) -> Result<NusbPipe, PipeError> {
     let io = |e: String| PipeError::Io(e);
-    // Vendor-class device: no OS driver configures it, so pick config 1
-    // ourselves before claiming (WinUSB does it for us and refuses the
-    // call). A refusal here is a dead or busy device.
+    // Vendor-class device: no OS driver configures it, so the pipe selects
+    // configuration 1 before it claims the interface. WinUSB selects it on
+    // its own and refuses the call. A refusal here is a dead or busy device.
     #[cfg(not(windows))]
     device
         .set_configuration(1)

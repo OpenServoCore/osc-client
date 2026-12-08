@@ -1,4 +1,4 @@
-//! The async client: one adapter, one command in flight, typed digests over
+//! The async client: one adapter, one request in flight, typed replies over
 //! the raw record stream. Payloads come from `osc_protocol::build`, so a
 //! client cannot emit a malformed instruction: an input the builders refuse
 //! answers [`Error::Invalid`] unsent. The adapter re-validates and its
@@ -206,7 +206,7 @@ pub struct Client<P: Pipe> {
     pub(crate) anchor: crate::wire::EdgeAnchor,
     info: AdapterInfo,
     guard: Duration,
-    /// A request sent whose terminal record was never read, and its guard:
+    /// A request sent whose DONE or ERROR was never read, and its guard:
     /// its future was dropped after the send. The next request reads its
     /// records off first.
     outstanding: Option<(Tag, Duration)>,
@@ -547,9 +547,9 @@ impl<P: Pipe> Client<P> {
         self.pipe.pause(d).await;
     }
 
-    /// Digest a single-status reply to `id`: exactly one OK status or an
-    /// error. A unicast reply must come from `id`: a late status of another
-    /// servo can land in this exchange's window.
+    /// The status of a reply to `id` that holds exactly one OK status, else
+    /// the error. A unicast reply must come from `id`, because a late status
+    /// of another servo can arrive in this exchange's window.
     fn sole_ok(id: Id, reply: Reply) -> Result<Status, Error> {
         if let Outcome::Timeout { slot } = reply.outcome {
             return Err(Error::Timeout { slot });

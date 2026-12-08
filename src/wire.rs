@@ -1,23 +1,25 @@
-//! The wire instrument: raw TX ops plus hardware-timestamped edge capture,
-//! the adapter's instrument requests (adapter-protocol sec 9). Deliberate protocol-
-//! breaking lives here and only here: OSC_EXCHANGE stays valid-by-
-//! construction, these ops bypass the adapter's shape validation on
-//! purpose (malformed frames are the point of an instrument). Wire ops are
-//! bus requests: one while an exchange is outstanding answers
-//! `Rejected(Busy)`, and vice versa.
+//! The wire instrument: raw sends and edge capture with hardware
+//! timestamps, the adapter's instrument requests (adapter-protocol sec 9).
+//! Frames that break the protocol on purpose are sent only from here.
+//! OSC_EXCHANGE stays valid by construction, and these requests skip the
+//! adapter's shape checks on purpose, because malformed frames are the
+//! point of an instrument. Wire requests are bus requests. One sent while
+//! an exchange is outstanding answers `Rejected(Busy)`, and the other way
+//! round.
 //!
-//! Capture is continuous from adapter boot, consumer-paced: drain at least
-//! every few ms of wire activity or the sticky overflow flag goes up.
-//! Edge ticks arrive as the engine domain's low 16 bits, one chronological
-//! ring per polarity. The rings merge by alternation (wire edges strictly
-//! alternate) and compose onto ONE monotone anchor chain: each tick places
-//! at the first u32 at or after its predecessor - exact for arbitrarily
-//! late drains. Unwrapping against the drain moment instead would alias
-//! any batch older than a u16 wrap (~3.6 ms at 18 MHz) by whole wraps;
-//! multi-ms host scheduling stalls hit that in long suite runs and
-//! scrambled ~0.2% of zero-gap burst decodes. Absolute placement across a
-//! quiet stretch stays exact as long as some EMPTY drain lands within a
-//! wrap of it - empty drains lift the anchor along `now`.
+//! Capture runs from the adapter's boot, and the caller paces the drains.
+//! A caller drains at least every few ms of wire activity, or the overflow
+//! flag goes up and stays up. Edge ticks arrive as the low 16 bits of the
+//! adapter's tick, in one ring per polarity in time order. The rings merge
+//! by alternation (wire edges strictly alternate) onto ONE monotone anchor
+//! chain. Each tick is placed at the first u32 at or after the one before
+//! it, which is exact for drains of any delay. Unwrapping against the drain
+//! moment instead would alias any batch older than a u16 wrap (~3.6 ms at
+//! 18 MHz) by whole wraps, and a host that stalls for several ms is enough
+//! to scramble the decode of bursts with no gap between frames. Absolute
+//! placement across a quiet stretch stays exact as long as some EMPTY drain
+//! comes within a wrap of it, because empty drains move the anchor along
+//! with `now`.
 
 use osc_adapter_protocol::envelope::HEADER;
 use osc_adapter_protocol::request::Request;
