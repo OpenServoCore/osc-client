@@ -89,6 +89,8 @@ There is no separate contributing guide. CI runs these checks on every pull requ
 - `cargo clippy` with `-D warnings` for each backend, and for the fake adapter with and without `instrument`.
 - The tests over the fake adapter, which need no hardware: `cargo test --no-default-features --features fake-adapter`, and the same with `fake-adapter,instrument`.
 
+[Testing a change](https://openservocore.dev/tests.html) in the OpenServoCore book says which other repositories' tests see a change to the client.
+
 ## License
 
 osc-client is licensed under either the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT) at your option.
