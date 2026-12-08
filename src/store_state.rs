@@ -56,16 +56,16 @@ pub mod fault {
 
 /// The operator line for an image on its defaults: whichever it is, and
 /// whatever the cause (blank, unreadable or another layout), the action is
-/// the same.
-pub const DEFAULTS: &str =
-    "settings not identified (defaults); run an identification: osc-ident run, then osc-ident save";
+/// the same. The line names no tool; a command-line consumer adds its own
+/// command.
+pub const DEFAULTS: &str = "settings not identified (defaults); the servo needs an identification";
 
 /// The operator line for unsaved changes.
 pub const NOT_SAVED: &str = "changes not saved: a reboot loses them";
 
 /// The operator line for a refused mode: the belt refuses it on a constant
-/// it cannot run on.
-pub const REFUSED: &str = "closed mode refused: Ke, the current cap or the speed ceiling is 0, unset; run an identification: osc-ident run";
+/// it cannot run on. Like [`DEFAULTS`], it names no tool.
+pub const REFUSED: &str = "closed mode refused: Ke, the current cap or the speed ceiling is 0, unset; the servo needs an identification";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
