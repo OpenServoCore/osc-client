@@ -1,13 +1,16 @@
-//! osc-client - the host-side client for the OSC bus.
-//! It is transport-generic. An async [`Client`] speaks the OSC adapter
-//! protocol ([`adapter_protocol`]) over any [`pipe::Pipe`]; [`blocking`] wraps it for
-//! synchronous callers. Register access is raw addr+len; protocol-normative
-//! common registers arrive as osc-servo-abi consts, per-model names through
-//! a [`descriptor`] the caller supplies (none is compiled in).
-//!
-//! All protocol timing lives in the adapter's engine; the only clock here is
-//! a coarse pipe guard that catches an unplugged adapter.
-
+// The README's programs use `osc_client::nusb`, so it is the crate doc only
+// where that module exists. Other builds get the short text below.
+#![cfg_attr(
+    all(feature = "nusb", not(target_arch = "wasm32")),
+    doc = include_str!("../README.md")
+)]
+#![cfg_attr(
+    not(all(feature = "nusb", not(target_arch = "wasm32"))),
+    doc = "osc-client is the Rust library that a program uses to control \
+           OpenServoCore smart servos through the OSC USB adapter. [`Client`] \
+           is the async client over any [`pipe::Pipe`]. The crate's README \
+           has the example programs for a new project."
+)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
