@@ -44,6 +44,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+`NusbPipe::open()` opens the first adapter on the bus. On a host with more than one adapter, `NusbPipe::list()` gives the USB serial number of each, and `NusbPipe::open_serial(serial)` opens the one with that serial number.
+
 With the `fake-adapter` feature, `osc_client::fake::FakePipe::new(BaudRate::B1000000, &[1, 2])` takes the place of `NusbPipe::open()?` and opens a simulated adapter with servos 1 and 2.
 
 `cargo run --example read_register -- 3` pings servo 3 and reads its position estimate. The example only reads from the bus.
