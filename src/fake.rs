@@ -98,7 +98,8 @@ pub mod seed {
     pub const NTC_K1_Q88: i16 = 563;
     /// CALIB `ntc_k2_q24`.
     pub const NTC_K2_Q24: u16 = 5779;
-    /// The NTC divider at 28 C (beta curve), where a trackless servo rests.
+    /// The NTC divider reading at 28 C (beta curve). The fake writes it into
+    /// a servo's `ntc_raw` whenever that register reads 0.
     pub const NTC_RAW_ROOM: u16 = 1913;
 }
 
@@ -106,8 +107,11 @@ pub mod seed {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Therm {
-    /// The rise is stamped: the I2t heat of the track's mean square
-    /// current over the NTC.
+    /// The seed writes the thermal calibration, and `t_winding_cc` reads the
+    /// NTC temperature plus a rise. The rise follows the mean square of the
+    /// track's current ([`FakePipe::set_track`]) with the time constant
+    /// [`heat_tau_s`] gives. Without a track the mean square is 0, so the
+    /// rise falls to 0.
     #[default]
     On,
     /// No thermal block: `t_winding_cc` reads the sentinel.
@@ -176,8 +180,10 @@ impl Winding {
     }
 }
 
-/// The kernel heat EWMA's time constant, seconds: `2^tau_shift` SLOW
-/// periods.
+/// Returns the time constant, in seconds, of the firmware's winding heat
+/// average for `thermal_tau_s`, the CONFIG field of that name in seconds.
+/// It is a power of two of the firmware's 16 ms heat periods, the one
+/// nearest to `thermal_tau_s`.
 pub fn heat_tau_s(thermal_tau_s: u16) -> f64 {
     (1u32 << tau_shift(thermal_tau_s)) as f64 * SLOW_PERIOD_MS as f64 / 1000.0
 }
@@ -266,10 +272,11 @@ impl FakePipe {
         &mut self.sim
     }
 
-    /// Servo `i` carries the dev board's sense chain as board data
-    /// ([`seed`]). The firmware writes it again at every start-up, so
-    /// FACTORY leaves it in place. Alone, the servo is factory-fresh (both images on their
-    /// defaults, never saved, never identified).
+    /// Servo `i` carries the osc-dev-v006 board's sense data as board data
+    /// ([`seed::SENSE`], [`seed::SENSE_EXT`]). The firmware writes it again
+    /// at every start-up, so FACTORY leaves it in place. Alone, the servo is
+    /// factory-fresh (both images on their defaults, never saved, never
+    /// identified).
     pub fn seed_board(&mut self, i: usize) {
         self.sim.set_servo_sense(i, seed::SENSE, seed::SENSE_EXT);
         self.publish_therm();
@@ -322,9 +329,10 @@ impl FakePipe {
         self.seed_board(i);
     }
 
-    /// Servo `i` (roster index) plays `track` back at the fast-tick rate:
-    /// its bursts and live telemetry registers show the recorded rows
-    /// instead of the synthetic ramp (see `Sim::set_track`).
+    /// Servo `i` (roster index) plays `track` back, one row per 50 us
+    /// control tick, and starts again at the end. Its bursts and live
+    /// telemetry registers show the recorded rows in place of generated
+    /// samples. An empty track brings the generated samples back.
     pub fn set_track(&mut self, i: usize, track: Vec<TelSample>) {
         let n = track.len().max(1) as f64;
         self.windings[i].i_sq_mean = track

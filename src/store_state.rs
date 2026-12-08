@@ -1,7 +1,7 @@
-//! Stored state and refused modes, the host half of the servo's
-//! `status_flags` store bits and its `refused_modes`: which persisted images
-//! boot did not load, whether the table in RAM changed since SAVE, and which
-//! modes the servo refuses on the constants it holds. The store bits are
+//! Stored state and refused modes, read from the servo's `status_flags` and
+//! `refused_modes` registers: which persisted images boot did not load,
+//! whether the table in RAM changed since SAVE, and which modes the servo
+//! refuses on the constants it holds. The store bits are
 //! information and refuse nothing. Only the mode check refuses a mode, and
 //! it latches `fault::CONFIG` when a refused mode is asked for. Bits and
 //! codes are the table's (`StatusFlags`, `ModeSet`, `FaultCode`). The texts

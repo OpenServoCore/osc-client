@@ -1,8 +1,14 @@
-//! Sans-io session: requests onto the pipe's byte stream and response
-//! records off it (adapter-protocol sec 3), with the crate's codec. It hands
-//! out the seq numbers and keeps the bytes of a record not yet whole. One
-//! bus request is outstanding at a time (adapter-protocol sec 3.2); the seq
-//! makes any adapter or pipe disagreement loud.
+//! The adapter session's record codec: requests onto the pipe's byte stream
+//! and response records off it (adapter-protocol sec 3). It does no I/O. The
+//! caller moves the bytes. It hands out the seq numbers and keeps the bytes
+//! of a record not yet whole. One bus request is outstanding at a time
+//! (adapter-protocol sec 3.2). The seq of each response shows when the
+//! adapter and the pipe disagree.
+//!
+//! [`crate::Client`] runs a [`Session`] of its own, so a user of the client
+//! does not need this module. [`Session`], [`Record`] and [`Tag`] are for a
+//! program that speaks the adapter protocol over its own transport, or that
+//! tests an adapter.
 
 use osc_adapter_protocol::envelope::{self, SEQ_NONE};
 use osc_adapter_protocol::request::Request;
@@ -93,8 +99,9 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// The crate's refusal of a field out of range or a record past 65537
-    /// bytes; nothing is appended and no seq is used.
+    /// The crate's refusal of a field out of range, or of a record longer
+    /// than its 16-bit `len` can count (adapter-protocol sec 3). Nothing is
+    /// appended and no seq is used.
     pub fn encode(&mut self, out: &mut Vec<u8>, req: &Request<'_>) -> Result<Tag, EncodeError> {
         let seq = self.next_seq;
         let at = out.len();

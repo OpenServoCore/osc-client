@@ -9,17 +9,13 @@
 //!
 //! Capture runs from the adapter's boot, and the caller paces the drains.
 //! A caller drains at least every few ms of wire activity, or the overflow
-//! flag goes up and stays up. Edge ticks arrive as the low 16 bits of the
-//! adapter's tick, in one ring per polarity in time order. The rings merge
-//! by alternation (wire edges strictly alternate) onto ONE monotone anchor
-//! chain. Each tick is placed at the first u32 at or after the one before
-//! it, which is exact for drains of any delay. Unwrapping against the drain
-//! moment instead would alias any batch older than a u16 wrap (~3.6 ms at
-//! 18 MHz) by whole wraps, and a host that stalls for several ms is enough
-//! to scramble the decode of bursts with no gap between frames. Absolute
-//! placement across a quiet stretch stays exact as long as some EMPTY drain
-//! comes within a wrap of it, because empty drains move the anchor along
-//! with `now`.
+//! flag goes up and stays up until [`Client::reset_capture`]. The client
+//! places the edges on one 32-bit timeline. The time between the edges of
+//! one stretch of wire activity stays exact however late the drain comes. A
+//! quiet stretch longer than one wrap of the adapter's 16-bit edge tick
+//! (about 3.6 ms at 18 MHz) keeps its length only when a drain during it
+//! came back empty. Otherwise it shows shorter by whole wraps. A caller
+//! that needs those gaps keeps draining while the wire is quiet.
 
 use osc_adapter_protocol::envelope::HEADER;
 use osc_adapter_protocol::request::Request;
@@ -283,6 +279,10 @@ fn unwrap_drain(anchor: &mut EdgeAnchor, now: u32, falls: &[u16], rises: &[u16])
                 rises[ri - 1]
             }
         };
+        // Placed against the edge before, not against the drain's `now`:
+        // that would alias any batch older than a u16 wrap (~3.6 ms at
+        // 18 MHz) by whole wraps, so a host stall of a few ms would scramble
+        // the decode of frames sent with no gap between them.
         let tick = match a {
             // First edge after a reset seeds at or before `now`.
             None => now.wrapping_sub((now as u16).wrapping_sub(t) as u32),

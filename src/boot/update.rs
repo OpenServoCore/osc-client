@@ -25,8 +25,9 @@ pub const CHIP_UID: usize = osc_servo_abi::device::CHIP_UID_LEN;
 
 /// How long [`Client::boot_confirm`] waits after a reset to the apps before
 /// it looks for them, with a margin of 2. It covers the bootloader's CRC of
-/// the stored image over at most the app region of the osc-dev-v006 board
-/// (58112 bytes), then the app's start-up waits of at most 65 ms.
+/// an app region of at most 58112 bytes, then the app's start-up waits of at
+/// most 65 ms. A board with a larger app region or a slower start-up needs a
+/// longer wait.
 pub const APP_UP: Duration =
     Duration::from_micros(MARGIN * (APP_REGION * CRC_NS_PER_BYTE + BRINGUP_NS).div_ceil(1_000));
 const APP_REGION: u64 = 58_112;

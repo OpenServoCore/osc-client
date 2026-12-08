@@ -1,8 +1,6 @@
-//! Browser backend over WebUSB: the same adapter interface as
-//! [`crate::nusb`], IF0 of 1209:0001 with class ff/4f/00, from a page or
-//! worker. Bindings are hand-written: web-sys
-//! keeps its WebUSB types behind `--cfg=web_sys_unstable_apis`, which every
-//! downstream build would have to set in rustflags.
+//! Browser backend over WebUSB: the same adapter interface as the native
+//! `nusb` backend, IF0 of 1209:0001 with class ff/4f/00, from a page or
+//! worker.
 
 use js_sys::Promise;
 use wasm_bindgen::prelude::*;
@@ -35,6 +33,9 @@ const EP_IN: u8 = usb::EP_IN & 0x7F;
 const IN_CAP: u32 = 4096;
 const IN_DEPTH: usize = 128;
 
+// Hand-written bindings: web-sys keeps its WebUSB types behind
+// `--cfg=web_sys_unstable_apis`, which every downstream build would have to
+// set in rustflags.
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(js_name = USBDevice, typescript_type = "USBDevice")]
@@ -212,8 +213,9 @@ impl WebUsbPipe {
         Ok(Self { device, rx })
     }
 
-    /// `transferIn` calls issued since open: IN_DEPTH at open, then one per
-    /// result taken, so this counts transfers, not recv calls.
+    /// `transferIn` calls issued since open. The pipe starts a fixed number
+    /// of them at open, then one per result taken, so this counts transfers,
+    /// not recv calls.
     pub fn transfers_in(&self) -> u64 {
         self.rx.issued()
     }

@@ -1,8 +1,8 @@
 //! Typed views over the common register blocks - the
-//! only registers a model-agnostic client may name. One READ per view;
-//! layout comes from `osc_servo_abi::table`, whose pin test holds it to
-//! the numbers the protocol documents. Identity sits at the same place on every
-//! firmware version; every other view stands behind
+//! only registers a model-agnostic client may name. One READ per view. The
+//! addresses and widths come from `osc_servo_abi::table`, which holds the
+//! numbers the protocol documents. Identity sits at the same place on every
+//! firmware version. Every other view stands behind
 //! [`Client::check_layout`].
 
 use osc_protocol::wire::Id;
